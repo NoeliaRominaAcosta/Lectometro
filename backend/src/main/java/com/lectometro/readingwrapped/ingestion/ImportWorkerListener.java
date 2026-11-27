@@ -1,0 +1,271 @@
+package com.lectometro.readingwrapped.ingestion;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lectometro.readingwrapped.analytics.AnalyticsService;
+import com.lectometro.readingwrapped.catalog.BookDto;
+import com.lectometro.readingwrapped.catalog.CatalogService;
+import io.awspring.cloud.sqs.annotation.SqsListener;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import org.apache.commons.csv.CSVFormat;
+import org.apache.commons.csv.CSVParser;
+import org.apache.commons.csv.CSVRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+
+@Component
+@ConditionalOnProperty(name = "app.worker.enabled", havingValue = "true", matchIfMissing = true)
+public class ImportWorkerListener {
+
+    private static final Logger log = LoggerFactory.getLogger(ImportWorkerListener.class);
+    private static final Duration WORKER_LOCK_TTL = Duration.ofMinutes(10);
+
+    private final ObjectMapper objectMapper;
+    private final S3Client s3Client;
+    private final ImportJobRepository importJobRepository;
+    private final IngestionService ingestionService;
+    private final CatalogService catalogService;
+    private final AnalyticsService analyticsService;
+    private final JdbcTemplate jdbcTemplate;
+    private final StringRedisTemplate redisTemplate;
+    private final List<CsvFormatParser> csvParsers;
+
+    public ImportWorkerListener(
+            ObjectMapper objectMapper,
+            S3Client s3Client,
+            ImportJobRepository importJobRepository,
+            IngestionService ingestionService,
+            CatalogService catalogService,
+            AnalyticsService analyticsService,
+            JdbcTemplate jdbcTemplate,
+            StringRedisTemplate redisTemplate,
+            List<CsvFormatParser> csvParsers) {
+        this.objectMapper = objectMapper;
+        this.s3Client = s3Client;
+        this.importJobRepository = importJobRepository;
+        this.ingestionService = ingestionService;
+        this.catalogService = catalogService;
+        this.analyticsService = analyticsService;
+        this.jdbcTemplate = jdbcTemplate;
+        this.redisTemplate = redisTemplate;
+        this.csvParsers = csvParsers;
+    }
+
+    @SqsListener("${app.aws.sqs.imports-queue:reading-imports-queue}")
+    public void onS3ImportEvent(String rawMessage) throws Exception {
+        JsonNode root = objectMapper.readTree(rawMessage);
+        JsonNode records = root.path("Records");
+
+        if (!records.isArray() || records.isEmpty()) {
+            // Evento de prueba S3:TestEvent se ignora si viene de S3 notification setup
+            if ("s3:TestEvent".equals(root.path("Event").asText())) {
+                log.info("Ignorando s3:TestEvent inicial de S3");
+                return;
+            }
+            throw new IllegalArgumentException("Mensaje SQS inválido: no contiene Records[]");
+        }
+
+        for (JsonNode record : records) {
+            String bucket = record.path("s3").path("bucket").path("name").asText("");
+            String rawKey = record.path("s3").path("object").path("key").asText("");
+            String s3Key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
+
+            processSingleS3Object(bucket, s3Key);
+        }
+    }
+
+    private void processSingleS3Object(String bucket, String s3Key) {
+        // 1. Validar formato estricto de s3Key: uploads/{userId}/{jobId}.csv
+        // Si es un Poison Pill (DoD 4: POISON_PILL_INVALID_KEY//...), lanzar excepción para que SQS reintente 3 veces y derive a DLQ
+        String[] parts = s3Key.split("/");
+        if (parts.length != 3 || !"uploads".equals(parts[0]) || !parts[2].endsWith(".csv")) {
+            log.error("Poison Pill o clave S3 malformada detectada: '{}'. Lanzando excepción para reintento / DLQ.", s3Key);
+            throw new IllegalArgumentException("Formato de s3Key inválido: " + s3Key);
+        }
+
+        UUID userId;
+        UUID jobId;
+        try {
+            userId = UUID.fromString(parts[1]);
+            jobId = UUID.fromString(parts[2].substring(0, parts[2].length() - 4));
+        } catch (IllegalArgumentException e) {
+            log.error("UUID inválido en s3Key '{}'. Lanzando excepción para DLQ.", s3Key);
+            throw new IllegalArgumentException("UUID malformado en s3Key: " + s3Key, e);
+        }
+
+        Optional<ImportJobDto> jobOpt = importJobRepository.findById(jobId);
+        if (jobOpt.isEmpty()) {
+            throw new IllegalStateException("ImportJob no existe en PostgreSQL: " + jobId);
+        }
+        ImportJobDto job = jobOpt.get();
+
+        // 2. Lock de ejecución del worker para evitar procesamiento concurrente duplicado (at-least-once delivery)
+        String workerExecLockKey = "import:worker:exec:" + userId + ":" + job.fileSha256();
+        Boolean acquired = redisTemplate.opsForValue()
+                .setIfAbsent(workerExecLockKey, jobId.toString(), WORKER_LOCK_TTL);
+        if (Boolean.FALSE.equals(acquired)) {
+            log.info("Lock activo para user={} sha256={}. Descartando mensaje duplicado.", userId, job.fileSha256());
+            return;
+        }
+
+        // Guardas de transición: PENDING -> PROCESSING
+        if (!importJobRepository.transitionStatus(jobId, ImportJobStatus.PENDING, ImportJobStatus.PROCESSING)) {
+            log.info("El job {} ya no está en estado PENDING (actual: {}). Omitiendo.", jobId, job.status());
+            return;
+        }
+
+        int totalRows = 0;
+        int processedRows = 0;
+        int failedRows = 0;
+        List<ImportJobDto.RowErrorDetail> rowErrors = new ArrayList<>();
+        Set<Integer> affectedYears = new HashSet<>();
+
+        try {
+            GetObjectRequest getReq = GetObjectRequest.builder()
+                    .bucket(bucket)
+                    .key(s3Key)
+                    .build();
+
+            // 3. Descarga por Streaming desde S3 (Prohibido readAllBytes() o readAllLines())
+            try (ResponseInputStream<GetObjectResponse> s3Stream = s3Client.getObject(getReq);
+                 Reader reader = new InputStreamReader(s3Stream, StandardCharsets.UTF_8);
+                 CSVParser csvParser = CSVFormat.DEFAULT.builder()
+                         .setHeader()
+                         .setSkipHeaderRecord(true)
+                         .setIgnoreEmptyLines(true)
+                         .setTrim(true)
+                         .build()
+                         .parse(reader)) {
+
+                Set<String> headers = csvParser.getHeaderMap().keySet();
+                CsvFormatParser strategy = selectParserStrategy(headers);
+
+                int rowNum = 0;
+                for (CSVRecord csvRecord : csvParser) {
+                    rowNum++;
+                    totalRows++;
+
+                    try {
+                        ParsedBookRow parsed = strategy.parseRecord(rowNum, csvRecord);
+                        if (!parsed.shouldProcess()) {
+                            continue;
+                        }
+
+                        // Enriquecimiento resiliente (Cache-Aside + OpenLibrary con Circuit Breaker)
+                        BookDto book = catalogService.resolveOrEnrichBook(
+                                parsed.rawIsbn13(),
+                                parsed.rawIsbn10(),
+                                parsed.title(),
+                                parsed.author(),
+                                parsed.pageCount(),
+                                parsed.publishYear()
+                        );
+
+                        // Persistencia con Idempotencia Dura: ON CONFLICT (user_id, book_id, date_read) DO UPDATE
+                        upsertUserRead(userId, book.id(), parsed);
+                        affectedYears.add(parsed.dateRead().getYear());
+                        processedRows++;
+
+                    } catch (CsvRowParseException rowEx) {
+                        failedRows++;
+                        if (rowErrors.size() < 100) {
+                            rowErrors.add(new ImportJobDto.RowErrorDetail(
+                                    rowEx.getRowNumber(),
+                                    rowEx.getRawIdentifier(),
+                                    rowEx.getMessage()
+                            ));
+                        }
+                    } catch (Exception unexpectedRowEx) {
+                        failedRows++;
+                        log.warn("Error procesando fila {} del job {}: {}", rowNum, jobId, unexpectedRowEx.getMessage());
+                        if (rowErrors.size() < 100) {
+                            rowErrors.add(new ImportJobDto.RowErrorDetail(
+                                    rowNum,
+                                    "ROW-" + rowNum,
+                                    unexpectedRowEx.getMessage() != null ? unexpectedRowEx.getMessage() : "Error inesperado"
+                            ));
+                        }
+                    }
+
+                    // Actualizar progreso en DB cada 25 filas para que el polling vea avance sin saturar I/O
+                    if (totalRows % 25 == 0) {
+                        importJobRepository.updateProgress(jobId, totalRows, processedRows, failedRows);
+                    }
+                }
+            }
+
+            // 4. Pre-cálculo CQRS del Wrapped anual para todos los años con lecturas
+            if (affectedYears.isEmpty()) {
+                affectedYears.add(2026);
+            }
+            for (Integer year : affectedYears) {
+                analyticsService.recalculateAndCacheWrapped(userId, year);
+            }
+
+            ImportJobStatus finalStatus = ImportJobStatus.resolveFinalStatus(processedRows, failedRows);
+            importJobRepository.finalizeJob(jobId, finalStatus, totalRows, processedRows, failedRows, rowErrors);
+            log.info("Job {} finalizado con estado {} (procesadas={}, fallidas={})",
+                    jobId, finalStatus, processedRows, failedRows);
+
+        } catch (Exception fatalEx) {
+            log.error("Fallo fatal procesando job {}: {}", jobId, fatalEx.getMessage(), fatalEx);
+            importJobRepository.finalizeJob(
+                    jobId,
+                    ImportJobStatus.FAILED,
+                    totalRows,
+                    processedRows,
+                    failedRows,
+                    List.of(new ImportJobDto.RowErrorDetail(0, s3Key, "Error fatal: " + fatalEx.getMessage()))
+            );
+        } finally {
+            ingestionService.releaseUploadLock(userId, job.fileSha256());
+            redisTemplate.delete(workerExecLockKey);
+        }
+    }
+
+    private CsvFormatParser selectParserStrategy(Set<String> headers) {
+        return csvParsers.stream()
+                .filter(p -> p.supportsHeaders(headers))
+                .findFirst()
+                .orElseGet(() -> csvParsers.getFirst());
+    }
+
+    private void upsertUserRead(UUID userId, UUID bookId, ParsedBookRow parsed) {
+        Integer pages = parsed.pageCount();
+        Integer rating = parsed.userRating();
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO user_reads (id, user_id, book_id, date_read, user_rating, pages_read)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (user_id, book_id, date_read) DO UPDATE SET
+                    user_rating = COALESCE(EXCLUDED.user_rating, user_reads.user_rating),
+                    pages_read = COALESCE(EXCLUDED.pages_read, user_reads.pages_read)
+                """,
+                UUID.randomUUID(),
+                userId,
+                bookId,
+                java.sql.Date.valueOf(parsed.dateRead()),
+                rating,
+                pages
+        );
+    }
+}

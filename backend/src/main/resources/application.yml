@@ -1,0 +1,125 @@
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: reading-wrapped
+  threads:
+    virtual:
+      enabled: true # Habilita Virtual Threads en Java 21 para I/O bloqueante
+  mvc:
+    problemdetails:
+      enabled: true
+
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/mi_db}
+    username: ${SPRING_DATASOURCE_USERNAME:postgres}
+    password: ${SPRING_DATASOURCE_PASSWORD:secreto}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        jdbc:
+          batch_size: 50
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+
+  data:
+    redis:
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
+      timeout: 3s
+
+  cloud:
+    aws:
+      region:
+        static: ${AWS_REGION:us-east-1}
+      credentials:
+        access-key: ${AWS_ACCESS_KEY_ID:test}
+        secret-key: ${AWS_SECRET_ACCESS_KEY:test}
+      endpoint: ${AWS_ENDPOINT_URL:http://localhost:4566}
+      s3:
+        path-style-access-enabled: true
+      sqs:
+        endpoint: ${AWS_ENDPOINT_URL:http://localhost:4566}
+
+app:
+  aws:
+    s3:
+      imports-bucket: ${S3_IMPORTS_BUCKET:reading-wrapped-imports}
+      assets-bucket: ${S3_ASSETS_BUCKET:reading-wrapped-assets}
+      presigned-endpoint: ${S3_PRESIGNED_ENDPOINT:http://localhost:4566}
+      public-cdn-base-url: ${CDN_BASE_URL:http://localhost:4566/reading-wrapped-assets}
+    sqs:
+      imports-queue: ${SQS_MAIN_QUEUE:reading-imports-queue}
+      dlq-queue: ${SQS_DLQ_QUEUE:reading-imports-dlq}
+  openlibrary:
+    base-url: ${OPENLIBRARY_BASE_URL:http://localhost:8089}
+  share:
+    public-base-url: ${PUBLIC_SHARE_BASE_URL:http://localhost:5173}
+  worker:
+    enabled: ${WORKER_ENABLED:true}
+
+resilience4j:
+  ratelimiter:
+    instances:
+      openLibraryApi:
+        limitForPeriod: 50
+        limitRefreshPeriod: 1s
+        timeoutDuration: 3s
+  retry:
+    retryAspectOrder: 1
+    instances:
+      openLibraryApi:
+        maxAttempts: 2
+        waitDuration: 100ms
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        enableRandomizedWait: true
+        randomizedWaitFactor: 0.5
+        retryExceptions:
+          - org.springframework.web.client.HttpServerErrorException
+          - org.springframework.web.client.ResourceAccessException
+  circuitbreaker:
+    circuitBreakerAspectOrder: 2
+    instances:
+      openLibraryApi:
+        registerHealthIndicator: true
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 20
+        minimumNumberOfCalls: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 30s
+        permittedNumberOfCallsInHalfOpenState: 3
+        recordExceptions:
+          - org.springframework.web.client.HttpServerErrorException
+          - org.springframework.web.client.ResourceAccessException
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,circuitbreakers,circuitbreakerevents
+  endpoint:
+    health:
+      show-details: always
+      probes:
+        enabled: true
+  health:
+    circuitbreakers:
+      enabled: true
+    redis:
+      enabled: true
+    db:
+      enabled: true

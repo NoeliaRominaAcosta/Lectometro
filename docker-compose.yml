@@ -1,0 +1,86 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: rw-postgres
+    environment:
+      POSTGRES_DB: mi_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: secreto
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mi_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: rw-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  localstack:
+    image: localstack/localstack:3.4
+    container_name: rw-localstack
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=s3,sqs
+      - DEFAULT_REGION=us-east-1
+      - AWS_DEFAULT_REGION=us-east-1
+    volumes:
+      - ./infra/localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal sqs get-queue-url --queue-name reading-imports-queue && awslocal s3api head-bucket --bucket reading-wrapped-imports"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  wiremock:
+    image: wiremock/wiremock:3.5.4
+    container_name: rw-wiremock
+    ports:
+      - "8089:8080"
+    volumes:
+      - ./infra/wiremock/mappings:/home/wiremock/mappings:ro
+    command: ["--global-response-templating", "--verbose"]
+
+  app:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: rw-backend
+    ports:
+      - "8080:8080"
+    environment:
+      - JAVA_TOOL_OPTIONS=-Xmx256m
+      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/mi_db
+      - SPRING_DATASOURCE_USERNAME=postgres
+      - SPRING_DATASOURCE_PASSWORD=secreto
+      - SPRING_DATA_REDIS_HOST=redis
+      - SPRING_DATA_REDIS_PORT=6379
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - S3_PRESIGNED_ENDPOINT=http://localhost:4566
+      - CDN_BASE_URL=http://localhost:4566/reading-wrapped-assets
+      - OPENLIBRARY_BASE_URL=http://wiremock:8080
+      - PUBLIC_SHARE_BASE_URL=http://localhost:5173
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      wiremock:
+        condition: service_started
+
+volumes:
+  pgdata:

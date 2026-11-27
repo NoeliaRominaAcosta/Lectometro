@@ -1,0 +1,145 @@
+package com.lectometro.readingwrapped.catalog;
+
+import java.sql.Array;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class BookJdbcRepository {
+
+    private final JdbcTemplate jdbcTemplate;
+
+    public BookJdbcRepository(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    private static final RowMapper<BookDto> BOOK_ROW_MAPPER = new RowMapper<>() {
+        @Override
+        public BookDto mapRow(ResultSet rs, int rowNum) throws SQLException {
+            Array genresArray = rs.getArray("genres");
+            List<String> genres = List.of();
+            if (genresArray != null) {
+                String[] raw = (String[]) genresArray.getArray();
+                if (raw != null) {
+                    genres = Arrays.asList(raw);
+                }
+            }
+            Timestamp createdTs = rs.getTimestamp("created_at");
+            return new BookDto(
+                    rs.getObject("id", UUID.class),
+                    rs.getString("isbn13"),
+                    rs.getString("title"),
+                    rs.getString("author"),
+                    rs.getString("description"),
+                    rs.getObject("page_count") != null ? rs.getInt("page_count") : null,
+                    genres,
+                    rs.getString("cover_url"),
+                    rs.getObject("publish_year") != null ? rs.getInt("publish_year") : null,
+                    rs.getBoolean("needs_enrichment"),
+                    rs.getString("source"),
+                    rs.getObject("created_by_user_id", UUID.class),
+                    createdTs != null ? createdTs.toInstant() : Instant.now()
+            );
+        }
+    };
+
+    public Optional<BookDto> findByIsbn13(String isbn13) {
+        List<BookDto> list = jdbcTemplate.query(
+                "SELECT * FROM books WHERE isbn13 = ?",
+                BOOK_ROW_MAPPER,
+                isbn13
+        );
+        return list.stream().findFirst();
+    }
+
+    public List<BookDto> searchByTitleOrAuthor(String query, int limit) {
+        String pattern = "%" + (query == null ? "" : query.trim().toLowerCase()) + "%";
+        return jdbcTemplate.query(
+                """
+                SELECT * FROM books
+                WHERE LOWER(title) LIKE ? OR LOWER(author) LIKE ? OR isbn13 LIKE ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                BOOK_ROW_MAPPER,
+                pattern, pattern, pattern.toUpperCase(), limit
+        );
+    }
+
+    /**
+     * Upsert atómico con COALESCE para completar solo campos vacíos sin pisar portadas o descripciones existentes.
+     */
+    public BookDto upsertBook(
+            String isbn13,
+            String title,
+            String author,
+            String description,
+            Integer pageCount,
+            List<String> genres,
+            String coverUrl,
+            Integer publishYear,
+            boolean needsEnrichment,
+            String source,
+            UUID createdByUserId) {
+
+        UUID newId = UUID.randomUUID();
+        String[] genresArr = (genres == null || genres.isEmpty())
+                ? new String[]{"Fiction"}
+                : genres.toArray(new String[0]);
+
+        return jdbcTemplate.queryForObject(
+                """
+                INSERT INTO books (
+                    id, isbn13, title, author, description, page_count,
+                    genres, cover_url, publish_year, needs_enrichment, source, created_by_user_id
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?
+                )
+                ON CONFLICT (isbn13) DO UPDATE SET
+                    title = COALESCE(NULLIF(books.title, ''), EXCLUDED.title),
+                    author = COALESCE(NULLIF(books.author, ''), EXCLUDED.author),
+                    description = COALESCE(books.description, EXCLUDED.description),
+                    page_count = COALESCE(books.page_count, EXCLUDED.page_count),
+                    genres = CASE
+                        WHEN books.genres IS NULL OR array_length(books.genres, 1) IS NULL THEN EXCLUDED.genres
+                        ELSE books.genres
+                    END,
+                    cover_url = COALESCE(books.cover_url, EXCLUDED.cover_url),
+                    publish_year = COALESCE(books.publish_year, EXCLUDED.publish_year),
+                    needs_enrichment = CASE
+                        WHEN books.needs_enrichment = FALSE THEN FALSE
+                        ELSE EXCLUDED.needs_enrichment
+                    END,
+                    source = CASE
+                        WHEN books.source = 'COMMUNITY' THEN 'COMMUNITY'
+                        WHEN books.source = 'OPEN_LIBRARY' THEN 'OPEN_LIBRARY'
+                        ELSE EXCLUDED.source
+                    END
+                RETURNING *
+                """,
+                BOOK_ROW_MAPPER,
+                newId,
+                isbn13,
+                title,
+                author,
+                description,
+                pageCount,
+                genresArr,
+                coverUrl,
+                publishYear,
+                needsEnrichment,
+                source,
+                createdByUserId
+        );
+    }
+}

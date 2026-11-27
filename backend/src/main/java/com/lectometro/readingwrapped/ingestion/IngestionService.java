@@ -1,0 +1,120 @@
+package com.lectometro.readingwrapped.ingestion;
+
+import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
+import java.time.Duration;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import software.amazon.awssdk.services.s3.presigner.model.PresignedPutObjectRequest;
+import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignRequest;
+
+@Service
+public class IngestionService {
+
+    private static final Duration LOCK_TTL = Duration.ofMinutes(10);
+
+    private final ImportJobRepository importJobRepository;
+    private final StringRedisTemplate redisTemplate;
+    private final S3Presigner s3Presigner;
+
+    @Value("${app.aws.s3.imports-bucket:reading-wrapped-imports}")
+    private String importsBucket;
+
+    public IngestionService(
+            ImportJobRepository importJobRepository,
+            StringRedisTemplate redisTemplate,
+            S3Presigner s3Presigner) {
+        this.importJobRepository = importJobRepository;
+        this.redisTemplate = redisTemplate;
+        this.s3Presigner = s3Presigner;
+    }
+
+    public record PresignedUrlResponse(
+            UUID jobId,
+            String uploadUrl,
+            String s3Key,
+            int expiresInSeconds,
+            String status
+    ) {}
+
+    public record PresignedUrlResult(
+            boolean conflict,
+            PresignedUrlResponse response
+    ) {}
+
+    public PresignedUrlResult requestPresignedUrl(
+            UUID userId,
+            String fileName,
+            String fileSha256,
+            long fileSizeBytes,
+            String sourceFormat) {
+
+        String lockKey = buildUploadLockKey(userId, fileSha256);
+        UUID newJobId = UUID.randomUUID();
+
+        Boolean acquired = redisTemplate.opsForValue()
+                .setIfAbsent(lockKey, newJobId.toString(), LOCK_TTL);
+
+        if (Boolean.FALSE.equals(acquired)) {
+            String existingJobIdStr = redisTemplate.opsForValue().get(lockKey);
+            UUID existingJobId = StringUtils.hasText(existingJobIdStr)
+                    ? UUID.fromString(existingJobIdStr)
+                    : newJobId;
+            String existingS3Key = buildS3Key(userId, existingJobId);
+            String presignedUrl = createPresignedPutUrl(existingS3Key);
+            return new PresignedUrlResult(
+                    true,
+                    new PresignedUrlResponse(existingJobId, presignedUrl, existingS3Key, 300, "PENDING")
+            );
+        }
+
+        String s3Key = buildS3Key(userId, newJobId);
+        importJobRepository.createJob(newJobId, userId, fileSha256.toLowerCase(), s3Key);
+        String uploadUrl = createPresignedPutUrl(s3Key);
+
+        return new PresignedUrlResult(
+                false,
+                new PresignedUrlResponse(newJobId, uploadUrl, s3Key, 300, "PENDING")
+        );
+    }
+
+    public ImportJobDto getJobStatus(UUID jobId) {
+        return importJobRepository.findById(jobId)
+                .orElseThrow(() -> new ResourceNotFoundException("Import job no encontrado: " + jobId));
+    }
+
+    public void releaseUploadLock(UUID userId, String fileSha256) {
+        if (userId != null && StringUtils.hasText(fileSha256)) {
+            redisTemplate.delete(buildUploadLockKey(userId, fileSha256));
+        }
+    }
+
+    public static String buildUploadLockKey(UUID userId, String fileSha256) {
+        return "import:lock:" + userId + ":" + fileSha256.toLowerCase();
+    }
+
+    public static String buildS3Key(UUID userId, UUID jobId) {
+        // Convención estricta de BACKEND_SPEC.md: uploads/{userId}/{jobId}.csv
+        return "uploads/" + userId + "/" + jobId + ".csv";
+    }
+
+    private String createPresignedPutUrl(String s3Key) {
+        PutObjectRequest putObjectRequest = PutObjectRequest.builder()
+                .bucket(importsBucket)
+                .key(s3Key)
+                .contentType("text/csv")
+                .build();
+
+        PutObjectPresignRequest presignRequest = PutObjectPresignRequest.builder()
+                .signatureDuration(Duration.ofSeconds(300))
+                .putObjectRequest(putObjectRequest)
+                .build();
+
+        PresignedPutObjectRequest presigned = s3Presigner.presignPutObject(presignRequest);
+        return presigned.url().toString();
+    }
+}
