@@ -76,7 +76,26 @@ public class BookJdbcRepository {
     }
 
     /**
+     * Obtiene un lote de libros pendientes de enriquecimiento (PENDING_RETRY / needs_enrichment = TRUE)
+     * utilizando el índice parcial idx_books_needs_enrichment.
+     */
+    public List<BookDto> findBooksNeedingEnrichment(int limit) {
+        return jdbcTemplate.query(
+                """
+                SELECT * FROM books
+                WHERE needs_enrichment = TRUE
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                BOOK_ROW_MAPPER,
+                limit
+        );
+    }
+
+    /**
      * Upsert atómico con COALESCE para completar solo campos vacíos sin pisar portadas o descripciones existentes.
+     * Si el libro estaba en fallback (genres = ['General Fiction'] o ['Fiction']) y llega enriquecimiento real
+     * desde OPEN_LIBRARY o COMMUNITY, actualiza los géneros y metadatos enriquecidos.
      */
     public BookDto upsertBook(
             String isbn13,
@@ -109,9 +128,13 @@ public class BookJdbcRepository {
                     title = COALESCE(NULLIF(books.title, ''), EXCLUDED.title),
                     author = COALESCE(NULLIF(books.author, ''), EXCLUDED.author),
                     description = COALESCE(books.description, EXCLUDED.description),
-                    page_count = COALESCE(books.page_count, EXCLUDED.page_count),
+                    page_count = CASE
+                        WHEN books.source = 'CSV_FALLBACK' AND books.page_count = 250 AND EXCLUDED.page_count IS NOT NULL THEN EXCLUDED.page_count
+                        ELSE COALESCE(books.page_count, EXCLUDED.page_count)
+                    END,
                     genres = CASE
                         WHEN books.genres IS NULL OR array_length(books.genres, 1) IS NULL THEN EXCLUDED.genres
+                        WHEN books.source = 'CSV_FALLBACK' AND EXCLUDED.source IN ('OPEN_LIBRARY', 'COMMUNITY') THEN EXCLUDED.genres
                         ELSE books.genres
                     END,
                     cover_url = COALESCE(books.cover_url, EXCLUDED.cover_url),

@@ -86,11 +86,16 @@ public class CatalogService {
         Optional<BookDto> existingInDb = bookRepository.findByIsbn13(isbn13);
         if (existingInDb.isPresent()) {
             BookDto found = existingInDb.get();
-            cacheBookInRedis(cacheKey, found);
-            return found;
+            // Si el libro ya está enriquecido o es NOT_APPLICABLE (needsEnrichment == false), lo devolvemos y cacheamos.
+            // Si está en PENDING_RETRY (needsEnrichment == true), continuamos al paso 3 para reintentar con OpenLibrary.
+            if (!found.needsEnrichment()) {
+                cacheBookInRedis(cacheKey, found);
+                return found;
+            }
+            log.debug("Libro {} en estado PENDING_RETRY en DB. Reintentando enriquecimiento con OpenLibrary.", isbn13);
         }
 
-        // 3. Cache Miss: Si es ISBN sintético (SYNTH-*), su estado es NOT_APPLICABLE (no aplica llamada a OpenLibrary)
+        // 3. Cache Miss o PENDING_RETRY: Si es ISBN sintético (SYNTH-*), su estado es NOT_APPLICABLE (no aplica llamada a OpenLibrary)
         OpenLibraryClient.ExternalBookMetadata meta;
         if (IsbnResolver.isSynthetic(isbn13)) {
             meta = new OpenLibraryClient.ExternalBookMetadata(
@@ -127,6 +132,85 @@ public class CatalogService {
             cacheBookInRedis(cacheKey, saved);
         }
         return saved;
+    }
+
+    /**
+     * Reintenta enriquecer un lote de libros con needs_enrichment = true (PENDING_RETRY).
+     * Respeta la máquina de estados BookEnrichmentStatus:
+     * - Si OpenLibrary responde con datos -> transiciona a ENRICHED (needs_enrichment = false) y calienta Redis.
+     * - Si OpenLibrary devuelve 404 / {} o el ISBN es SYNTH-* -> transiciona a NOT_APPLICABLE (needs_enrichment = false) y calienta Redis.
+     * - Si OpenLibrary sigue caído (503/429/CircuitBreaker OPEN) -> permanece en PENDING_RETRY (needs_enrichment = true).
+     *
+     * @param batchSize cantidad máxima de libros a procesar en esta corrida
+     * @return cantidad de libros que salieron de PENDING_RETRY (pasaron a ENRICHED o NOT_APPLICABLE)
+     */
+    public int retryPendingBookEnrichments(int batchSize) {
+        List<BookDto> pendingBooks = bookRepository.findBooksNeedingEnrichment(batchSize);
+        if (pendingBooks.isEmpty()) {
+            return 0;
+        }
+
+        int resolvedCount = 0;
+        for (BookDto pending : pendingBooks) {
+            BookEnrichmentStatus currentStatus = BookEnrichmentStatus.fromBookState(
+                    pending.isbn13(), pending.needsEnrichment(), pending.source());
+
+            OpenLibraryClient.ExternalBookMetadata meta;
+            if (IsbnResolver.isSynthetic(pending.isbn13())) {
+                meta = new OpenLibraryClient.ExternalBookMetadata(
+                        pending.title(),
+                        pending.description(),
+                        pending.pageCount() != null ? pending.pageCount() : 250,
+                        pending.genres() != null && !pending.genres().isEmpty() ? pending.genres() : List.of("Indie & Editions"),
+                        pending.coverUrl(),
+                        pending.publishYear(),
+                        BookEnrichmentStatus.NOT_APPLICABLE,
+                        BookEnrichmentStatus.NOT_APPLICABLE.toNeedsEnrichmentFlag(),
+                        "CSV_FALLBACK"
+                );
+            } else {
+                meta = openLibraryClient.fetchByIsbn(
+                        pending.isbn13(),
+                        pending.title(),
+                        pending.author(),
+                        pending.pageCount(),
+                        pending.publishYear()
+                );
+            }
+
+            BookEnrichmentStatus nextStatus = meta.enrichmentStatus();
+            if (!currentStatus.canTransitionTo(nextStatus)) {
+                continue;
+            }
+
+            // Si sigue en PENDING_RETRY por fallo temporal o Circuit Breaker abierto, no hacemos escritura innecesaria en DB
+            if (nextStatus == BookEnrichmentStatus.PENDING_RETRY) {
+                continue;
+            }
+
+            BookDto updated = bookRepository.upsertBook(
+                    pending.isbn13(),
+                    StringUtils.hasText(pending.title()) ? pending.title() : meta.title(),
+                    StringUtils.hasText(pending.author()) ? pending.author() : "Autor Desconocido",
+                    meta.description(),
+                    meta.pageCount() != null ? meta.pageCount() : pending.pageCount(),
+                    meta.genres(),
+                    meta.coverUrl(),
+                    meta.publishYear() != null ? meta.publishYear() : pending.publishYear(),
+                    nextStatus.toNeedsEnrichmentFlag(),
+                    meta.source(),
+                    pending.createdByUserId()
+            );
+
+            cacheBookInRedis(BOOK_CACHE_PREFIX + updated.isbn13(), updated);
+            resolvedCount++;
+        }
+
+        if (resolvedCount > 0) {
+            log.info("Job de re-enriquecimiento completado: {}/{} libros salieron de PENDING_RETRY.",
+                    resolvedCount, pendingBooks.size());
+        }
+        return resolvedCount;
     }
 
     public List<BookDto> searchBooks(String query) {

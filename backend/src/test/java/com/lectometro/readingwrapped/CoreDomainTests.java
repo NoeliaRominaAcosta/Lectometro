@@ -5,8 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lectometro.readingwrapped.analytics.AnalyticsService;
 import com.lectometro.readingwrapped.analytics.WrappedPayload;
 import com.lectometro.readingwrapped.catalog.Book;
+import com.lectometro.readingwrapped.catalog.BookDto;
 import com.lectometro.readingwrapped.catalog.BookEnrichmentStatus;
+import com.lectometro.readingwrapped.catalog.BookJdbcRepository;
+import com.lectometro.readingwrapped.catalog.CatalogService;
 import com.lectometro.readingwrapped.catalog.IsbnResolver;
+import com.lectometro.readingwrapped.catalog.OpenLibraryClient;
 import com.lectometro.readingwrapped.ingestion.CsvRowParseException;
 import com.lectometro.readingwrapped.ingestion.GoodreadsCsvParser;
 import com.lectometro.readingwrapped.ingestion.ImportJobDto;
@@ -24,6 +28,7 @@ import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -262,5 +267,104 @@ class CoreDomainTests {
         assertEquals(
                 BookEnrichmentStatus.ENRICHED,
                 BookEnrichmentStatus.fromBookState("9780441172719", false, "OPEN_LIBRARY"));
+    }
+
+    @Test
+    void testBookEnrichmentRetryJobAndWorker() {
+        List<BookDto> upsertedBooks = new java.util.ArrayList<>();
+        BookJdbcRepository bookRepository = new BookJdbcRepository(null) {
+            @Override
+            public List<BookDto> findBooksNeedingEnrichment(int limit) {
+                return List.of(
+                        // Libro 1: En PENDING_RETRY -> OpenLibrary ahora responde OK (transiciona a ENRICHED)
+                        new BookDto(
+                                UUID.randomUUID(), "9780441172719", "Dune", "Frank Herbert", null, 250,
+                                List.of("General Fiction"), null, 1965, true, "CSV_FALLBACK", null, Instant.now()),
+                        // Libro 2: En PENDING_RETRY -> OpenLibrary sigue caído (503 -> permanece en PENDING_RETRY)
+                        new BookDto(
+                                UUID.randomUUID(), "9788466657662", "El camino de los reyes", "Brandon Sanderson", null, 1200,
+                                List.of("General Fiction"), null, 2010, true, "CSV_FALLBACK", null, Instant.now()),
+                        // Libro 3: En PENDING_RETRY -> OpenLibrary devuelve 404 / {} (transiciona a NOT_APPLICABLE)
+                        new BookDto(
+                                UUID.randomUUID(), "9789999999999", "Edición Rara", "Autor Indie", null, 200,
+                                List.of("General Fiction"), null, 2022, true, "CSV_FALLBACK", null, Instant.now())
+                );
+            }
+
+            @Override
+            public BookDto upsertBook(
+                    String isbn13,
+                    String title,
+                    String author,
+                    String description,
+                    Integer pageCount,
+                    List<String> genres,
+                    String coverUrl,
+                    Integer publishYear,
+                    boolean needsEnrichment,
+                    String source,
+                    UUID createdByUserId) {
+                BookDto saved = new BookDto(
+                        UUID.randomUUID(), isbn13, title, author, description, pageCount,
+                        genres, coverUrl, publishYear, needsEnrichment, source, createdByUserId, Instant.now());
+                upsertedBooks.add(saved);
+                return saved;
+            }
+        };
+
+        OpenLibraryClient openLibraryClient = new OpenLibraryClient((org.springframework.web.client.RestClient) null) {
+            @Override
+            public ExternalBookMetadata fetchByIsbn(
+                    String isbn13,
+                    String fallbackTitle,
+                    String fallbackAuthor,
+                    Integer fallbackPages,
+                    Integer fallbackPublishYear) {
+                return switch (isbn13) {
+                    case "9780441172719" -> new ExternalBookMetadata(
+                            "Dune", null, 688, List.of("Science Fiction"),
+                            "https://covers.openlibrary.org/b/isbn/9780441172719-L.jpg", 1965,
+                            BookEnrichmentStatus.ENRICHED, false, "OPEN_LIBRARY"
+                    );
+                    case "9788466657662" -> new ExternalBookMetadata(
+                            "El camino de los reyes", null, 1200, List.of("General Fiction"),
+                            null, 2010,
+                            BookEnrichmentStatus.PENDING_RETRY, true, "CSV_FALLBACK"
+                    );
+                    default -> new ExternalBookMetadata(
+                            "Edición Rara", null, 200, List.of("Fiction"),
+                            null, 2022,
+                            BookEnrichmentStatus.NOT_APPLICABLE, false, "CSV_FALLBACK"
+                    );
+                };
+            }
+        };
+
+        StringRedisTemplate redisTemplate = new StringRedisTemplate();
+        CatalogService catalogService = new CatalogService(
+                bookRepository,
+                openLibraryClient,
+                redisTemplate,
+                new ObjectMapper().findAndRegisterModules(),
+                null,
+                null,
+                null
+        );
+
+        int resolved = catalogService.retryPendingBookEnrichments(25);
+        assertEquals(2, resolved, "Solo los libros que pasan a ENRICHED o NOT_APPLICABLE deben contarse como resueltos");
+        assertEquals(2, upsertedBooks.size(), "El libro que sigue en PENDING_RETRY no debe generar escritura innecesaria");
+
+        BookDto resolvedDune = upsertedBooks.get(0);
+        assertEquals("9780441172719", resolvedDune.isbn13());
+        assertFalse(resolvedDune.needsEnrichment());
+        assertEquals("OPEN_LIBRARY", resolvedDune.source());
+        assertEquals(688, resolvedDune.pageCount());
+        assertEquals(List.of("Science Fiction"), resolvedDune.genres());
+
+        BookDto resolvedRare = upsertedBooks.get(1);
+        assertEquals("9789999999999", resolvedRare.isbn13());
+        assertFalse(resolvedRare.needsEnrichment());
+        assertEquals("CSV_FALLBACK", resolvedRare.source());
     }
 }

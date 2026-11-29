@@ -11,6 +11,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
@@ -24,10 +25,15 @@ public class OpenLibraryClient {
 
     private final RestClient restClient;
 
+    @Autowired
     public OpenLibraryClient(
             RestClient.Builder restClientBuilder,
             @Value("${app.openlibrary.base-url:http://localhost:8089}") String baseUrl) {
-        this.restClient = restClientBuilder.baseUrl(baseUrl).build();
+        this(restClientBuilder.baseUrl(baseUrl).build());
+    }
+
+    public OpenLibraryClient(RestClient restClient) {
+        this.restClient = restClient;
     }
 
     public record ExternalBookMetadata(

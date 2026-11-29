@@ -66,6 +66,10 @@ app:
       dlq-queue: ${SQS_DLQ_QUEUE:reading-imports-dlq}
   openlibrary:
     base-url: ${OPENLIBRARY_BASE_URL:http://localhost:8089}
+  catalog:
+    enrichment-retry:
+      fixed-delay-ms: ${ENRICHMENT_RETRY_DELAY_MS:60000}
+      batch-size: ${ENRICHMENT_RETRY_BATCH_SIZE:25}
   share:
     public-base-url: ${PUBLIC_SHARE_BASE_URL:http://localhost:5173}
   security:
