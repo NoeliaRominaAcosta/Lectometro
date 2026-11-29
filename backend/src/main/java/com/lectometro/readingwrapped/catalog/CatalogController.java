@@ -9,6 +9,7 @@ import jakarta.validation.constraints.Positive;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -21,6 +22,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/catalog/books")
+@ConditionalOnProperty(name = "app.api.enabled", havingValue = "true", matchIfMissing = true)
 public class CatalogController {
 
     private final CatalogService catalogService;
@@ -35,6 +37,7 @@ public class CatalogController {
     }
 
     public record CoverUploadUrlRequest(
+            String bookId,
             @NotBlank(message = "contentType es obligatorio") String contentType,
             @Positive @Max(value = 1048576, message = "fileSizeBytes no puede superar 1 MB") long fileSizeBytes
     ) {}
@@ -43,7 +46,8 @@ public class CatalogController {
     @ResponseStatus(HttpStatus.CREATED)
     public CatalogService.CoverUploadUrlResponse requestCoverUploadUrl(
             @Valid @RequestBody CoverUploadUrlRequest request) {
-        return catalogService.generateCoverUploadUrl(request.contentType(), request.fileSizeBytes());
+        return catalogService.generateCoverUploadUrl(
+                request.bookId(), request.contentType(), request.fileSizeBytes());
     }
 
     public record MarkAsReadDto(

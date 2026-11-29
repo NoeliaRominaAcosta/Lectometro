@@ -1,18 +1,24 @@
 package com.lectometro.readingwrapped;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lectometro.readingwrapped.analytics.AnalyticsService;
 import com.lectometro.readingwrapped.analytics.WrappedPayload;
+import com.lectometro.readingwrapped.catalog.Book;
 import com.lectometro.readingwrapped.catalog.IsbnResolver;
 import com.lectometro.readingwrapped.ingestion.CsvRowParseException;
 import com.lectometro.readingwrapped.ingestion.GoodreadsCsvParser;
+import com.lectometro.readingwrapped.ingestion.ImportJobDto;
 import com.lectometro.readingwrapped.ingestion.ImportJobStatus;
 import com.lectometro.readingwrapped.ingestion.ParsedBookRow;
 import com.lectometro.readingwrapped.ingestion.StoryGraphCsvParser;
+import com.lectometro.readingwrapped.shared.UserContextResolver;
 import java.io.StringReader;
 import java.lang.reflect.Method;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.UUID;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
@@ -147,5 +153,82 @@ class CoreDomainTests {
         WrappedPayload.ArchetypeMetrics a6 = (WrappedPayload.ArchetypeMetrics) evalMethod.invoke(
                 service, 10, 3000, 4.0, List.of(), List.of());
         assertEquals("ECLECTIC_EXPLORER", a6.code());
+    }
+
+    @Test
+    void testGoodreadsRequiresDateReadAndDoesNotFallbackToDateAdded() throws Exception {
+        GoodreadsCsvParser goodreadsParser = new GoodreadsCsvParser();
+        String goodreadsCsv = """
+                Book Id,Title,Author,ISBN,ISBN13,My Rating,Number of Pages,Original Publication Year,Date Read,Date Added,Exclusive Shelf
+                104,Libro Sin Date Read,Autor Z,="",="9780441172719",4,320,2021,,2026/03/10,read
+                """;
+        try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).build()
+                .parse(new StringReader(goodreadsCsv))) {
+            CSVRecord record = parser.getRecords().getFirst();
+            ParsedBookRow row = goodreadsParser.parseRecord(1, record);
+            assertFalse(row.shouldProcess(), "Si Date Read está vacío no debe procesarse usando Date Added");
+        }
+    }
+
+    @Test
+    void testSignedJwtAndGuestSessionResolutionAndImportJobDtoContract() throws Exception {
+        String secret = "test-hmac-secret-key-2026";
+        UUID expectedUser = UUID.randomUUID();
+
+        // 1. JWT firmado válido
+        String jwt = UserContextResolver.createSignedJwt(expectedUser, 300, secret);
+        UUID resolvedFromJwt = UserContextResolver.resolveUserId(null, "Bearer " + jwt, secret);
+        assertEquals(expectedUser, resolvedFromJwt);
+
+        // 2. JWT adulterado debe fallar
+        assertThrows(IllegalArgumentException.class,
+                () -> UserContextResolver.resolveUserId(null, "Bearer " + jwt + "tampered", secret));
+
+        // 3. Guest UUID firmado válido
+        String signedGuest = UserContextResolver.createSignedGuestSession(expectedUser, secret);
+        UUID resolvedFromGuest = UserContextResolver.resolveUserId(signedGuest, null, secret);
+        assertEquals(expectedUser, resolvedFromGuest);
+
+        // 4. Contrato JSON de ImportJobDto (Sección 3.2: no debe exponer userId, fileSha256 ni s3Key)
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.findAndRegisterModules();
+        ImportJobDto dto = new ImportJobDto(
+                UUID.randomUUID(),
+                expectedUser,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "uploads/u/j.csv",
+                ImportJobStatus.PARTIAL_SUCCESS,
+                10,
+                9,
+                1,
+                100,
+                List.of(new ImportJobDto.RowErrorDetail(4, "ISBN-X", "Fecha inválida")),
+                Instant.now(),
+                Instant.now()
+        );
+        JsonNode jsonNode = mapper.readTree(mapper.writeValueAsString(dto));
+        assertTrue(jsonNode.has("jobId"));
+        assertTrue(jsonNode.has("status"));
+        assertFalse(jsonNode.has("userId"));
+        assertFalse(jsonNode.has("fileSha256"));
+        assertFalse(jsonNode.has("s3Key"));
+
+        // 5. Entidad Book -> BookDto
+        Book entity = new Book(
+                UUID.randomUUID(),
+                "9789878433127",
+                "Nuestra parte de noche",
+                "Mariana Enriquez",
+                "Descripción",
+                672,
+                List.of("Horror"),
+                "https://cdn/covers/b1.webp",
+                2019,
+                false,
+                "COMMUNITY",
+                expectedUser,
+                Instant.now()
+        );
+        assertEquals("9789878433127", entity.toDto().isbn13());
     }
 }

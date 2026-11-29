@@ -35,8 +35,7 @@ public class GoodreadsCsvParser implements CsvFormatParser {
         String rawIdentifier = cleanDisplayIdentifier(rawIsbn13, rawIsbn10, getSafe(record, "Book Id"));
 
         String rawDateRead = getSafe(record, "Date Read");
-        String rawDateAdded = getSafe(record, "Date Added");
-        String dateCandidate = StringUtils.hasText(rawDateRead) ? rawDateRead.trim() : rawDateAdded.trim();
+        String dateCandidate = StringUtils.hasText(rawDateRead) ? rawDateRead.trim() : "";
 
         if (!StringUtils.hasText(dateCandidate)) {
             return ParsedBookRow.skipped(rowNumber);

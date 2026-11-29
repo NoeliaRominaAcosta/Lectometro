@@ -64,6 +64,14 @@ public class AnalyticsService {
         recalculateAndCacheWrapped(userId, year);
     }
 
+    public void invalidateUserWrappedCache(UUID userId, int year) {
+        try {
+            redisTemplate.delete(buildUserWrappedCacheKey(userId, year));
+        } catch (Exception e) {
+            log.warn("No se pudo invalidar caché Redis wrapped:{}:{}: {}", userId, year, e.getMessage());
+        }
+    }
+
     @Transactional
     public WrappedPayload recalculateAndCacheWrapped(UUID userId, int year) {
         LocalDate start = LocalDate.of(year, 1, 1);

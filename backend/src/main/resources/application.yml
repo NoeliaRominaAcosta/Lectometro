@@ -68,6 +68,10 @@ app:
     base-url: ${OPENLIBRARY_BASE_URL:http://localhost:8089}
   share:
     public-base-url: ${PUBLIC_SHARE_BASE_URL:http://localhost:5173}
+  security:
+    jwt-secret: ${JWT_SECRET:reading-wrapped-default-hmac-sha256-secret-key-2026}
+  api:
+    enabled: ${API_ENABLED:true}
   worker:
     enabled: ${WORKER_ENABLED:true}
 
@@ -123,3 +127,26 @@ management:
       enabled: true
     db:
       enabled: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: api
+app:
+  api:
+    enabled: true
+  worker:
+    enabled: false
+
+---
+spring:
+  config:
+    activate:
+      on-profile: worker
+app:
+  api:
+    enabled: false
+  worker:
+    enabled: true
+

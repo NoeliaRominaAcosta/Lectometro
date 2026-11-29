@@ -2,6 +2,7 @@ package com.lectometro.readingwrapped.analytics;
 
 import com.lectometro.readingwrapped.shared.UserContextResolver;
 import java.util.UUID;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/wrapped")
+@ConditionalOnProperty(name = "app.api.enabled", havingValue = "true", matchIfMissing = true)
 public class WrappedController {
 
     private final AnalyticsService analyticsService;

@@ -139,6 +139,10 @@ public class CatalogService {
     ) {}
 
     public CoverUploadUrlResponse generateCoverUploadUrl(String contentType, long fileSizeBytes) {
+        return generateCoverUploadUrl(null, contentType, fileSizeBytes);
+    }
+
+    public CoverUploadUrlResponse generateCoverUploadUrl(String bookId, String contentType, long fileSizeBytes) {
         List<String> allowedTypes = List.of("image/webp", "image/jpeg", "image/png");
         if (!allowedTypes.contains(contentType)) {
             throw new IllegalArgumentException("Tipo de imagen no permitido: " + contentType);
@@ -147,8 +151,11 @@ public class CatalogService {
             throw new IllegalArgumentException("El tamaño de la portada no puede superar 1 MB");
         }
 
-        String ext = contentType.equals("image/png") ? "png" : (contentType.equals("image/jpeg") ? "jpg" : "webp");
-        String coverKey = "covers/" + UUID.randomUUID().toString().replace("-", "").substring(0, 12) + "." + ext;
+        String resolvedBookId = StringUtils.hasText(bookId)
+                ? bookId.trim().replaceAll("[^a-zA-Z0-9_-]", "")
+                : UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        // Sección 3.5.2 de BACKEND_SPEC.md: covers/{bookId}.webp
+        String coverKey = "covers/" + resolvedBookId + ".webp";
 
         PutObjectRequest objectRequest = PutObjectRequest.builder()
                 .bucket(assetsBucket)
@@ -211,6 +218,7 @@ public class CatalogService {
                     saved.pageCount()
             );
 
+            analyticsService.invalidateUserWrappedCache(userId, dateRead.getYear());
             analyticsService.recalculateAndCacheWrappedAsync(userId, dateRead.getYear());
         }
 
