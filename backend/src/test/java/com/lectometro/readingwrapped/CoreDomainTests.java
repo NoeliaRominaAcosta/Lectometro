@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lectometro.readingwrapped.analytics.AnalyticsService;
 import com.lectometro.readingwrapped.analytics.WrappedPayload;
 import com.lectometro.readingwrapped.catalog.Book;
+import com.lectometro.readingwrapped.catalog.BookEnrichmentStatus;
 import com.lectometro.readingwrapped.catalog.IsbnResolver;
 import com.lectometro.readingwrapped.ingestion.CsvRowParseException;
 import com.lectometro.readingwrapped.ingestion.GoodreadsCsvParser;
@@ -230,5 +231,36 @@ class CoreDomainTests {
                 Instant.now()
         );
         assertEquals("9789878433127", entity.toDto().isbn13());
+    }
+
+    @Test
+    void testBookEnrichmentStatusStateMachine() {
+        // 1. Transiciones válidas desde PENDING_RETRY
+        assertTrue(BookEnrichmentStatus.PENDING_RETRY.canTransitionTo(BookEnrichmentStatus.ENRICHED));
+        assertTrue(BookEnrichmentStatus.PENDING_RETRY.canTransitionTo(BookEnrichmentStatus.NOT_APPLICABLE));
+
+        // 2. ENRICHED es estado terminal (no vuelve a PENDING_RETRY ni NOT_APPLICABLE)
+        assertFalse(BookEnrichmentStatus.ENRICHED.canTransitionTo(BookEnrichmentStatus.PENDING_RETRY));
+        assertFalse(BookEnrichmentStatus.ENRICHED.canTransitionTo(BookEnrichmentStatus.NOT_APPLICABLE));
+
+        // 3. NOT_APPLICABLE no permite pasar a PENDING_RETRY (evita reintentos infinitos en SYNTH-* o 404)
+        assertFalse(BookEnrichmentStatus.NOT_APPLICABLE.canTransitionTo(BookEnrichmentStatus.PENDING_RETRY));
+        assertTrue(BookEnrichmentStatus.NOT_APPLICABLE.canTransitionTo(BookEnrichmentStatus.ENRICHED));
+
+        // 4. Flag needs_enrichment solo es true para PENDING_RETRY
+        assertTrue(BookEnrichmentStatus.PENDING_RETRY.toNeedsEnrichmentFlag());
+        assertFalse(BookEnrichmentStatus.ENRICHED.toNeedsEnrichmentFlag());
+        assertFalse(BookEnrichmentStatus.NOT_APPLICABLE.toNeedsEnrichmentFlag());
+
+        // 5. Resolución desde estado persistido
+        assertEquals(
+                BookEnrichmentStatus.NOT_APPLICABLE,
+                BookEnrichmentStatus.fromBookState("SYNTH-1234567890abcd", false, "CSV_FALLBACK"));
+        assertEquals(
+                BookEnrichmentStatus.PENDING_RETRY,
+                BookEnrichmentStatus.fromBookState("9780441172719", true, "CSV_FALLBACK"));
+        assertEquals(
+                BookEnrichmentStatus.ENRICHED,
+                BookEnrichmentStatus.fromBookState("9780441172719", false, "OPEN_LIBRARY"));
     }
 }

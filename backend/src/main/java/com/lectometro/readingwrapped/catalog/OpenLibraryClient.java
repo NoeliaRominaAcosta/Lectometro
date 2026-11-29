@@ -37,6 +37,7 @@ public class OpenLibraryClient {
             List<String> genres,
             String coverUrl,
             Integer publishYear,
+            BookEnrichmentStatus enrichmentStatus,
             boolean needsEnrichment,
             String source
     ) {}
@@ -61,16 +62,19 @@ public class OpenLibraryClient {
                 .retrieve()
                 .body(JsonNode.class);
 
+        // Si OpenLibrary devuelve {} (404 lógico: el ISBN no existe en su catálogo),
+        // se marca como NOT_APPLICABLE (needsEnrichment = false) para evitar reintentos infinitos.
         if (root == null || root.isEmpty()) {
             return new ExternalBookMetadata(
                     fallbackTitle,
                     null,
-                    fallbackPages,
+                    fallbackPages != null ? fallbackPages : 250,
                     List.of("Fiction"),
-                    "https://covers.openlibrary.org/b/isbn/" + isbn13 + "-L.jpg",
+                    null,
                     fallbackPublishYear,
-                    false,
-                    "OPEN_LIBRARY"
+                    BookEnrichmentStatus.NOT_APPLICABLE,
+                    BookEnrichmentStatus.NOT_APPLICABLE.toNeedsEnrichmentFlag(),
+                    "CSV_FALLBACK"
             );
         }
 
@@ -119,7 +123,8 @@ public class OpenLibraryClient {
                 genres,
                 coverUrl,
                 pubYear,
-                false,
+                BookEnrichmentStatus.ENRICHED,
+                BookEnrichmentStatus.ENRICHED.toNeedsEnrichmentFlag(),
                 "OPEN_LIBRARY"
         );
     }
@@ -133,10 +138,26 @@ public class OpenLibraryClient {
             Integer fallbackPublishYear,
             Throwable ex) {
 
+        // Si OpenLibrary devolvió 404 HTTP explícito, no es un fallo temporal sino NOT_APPLICABLE
+        if (ex instanceof org.springframework.web.client.HttpClientErrorException.NotFound) {
+            log.info("ISBN {} no encontrado en OpenLibrary (404). Marcando como NOT_APPLICABLE.", isbn13);
+            return new ExternalBookMetadata(
+                    StringUtils.hasText(fallbackTitle) ? fallbackTitle : "Libro " + isbn13,
+                    null,
+                    fallbackPages != null ? fallbackPages : 250,
+                    List.of("General Fiction"),
+                    null,
+                    fallbackPublishYear,
+                    BookEnrichmentStatus.NOT_APPLICABLE,
+                    BookEnrichmentStatus.NOT_APPLICABLE.toNeedsEnrichmentFlag(),
+                    "CSV_FALLBACK"
+            );
+        }
+
         if (ex instanceof CallNotPermittedException) {
             log.debug("CircuitBreaker OPEN para OpenLibrary (ISBN {}). Aplicando fallback instantáneo.", isbn13);
         } else {
-            log.warn("Fallo al consultar OpenLibrary para ISBN {}: {}. Aplicando CSV_FALLBACK.",
+            log.warn("Fallo temporal al consultar OpenLibrary para ISBN {}: {}. Marcando PENDING_RETRY.",
                     isbn13, ex.getMessage());
         }
 
@@ -147,7 +168,8 @@ public class OpenLibraryClient {
                 List.of("General Fiction"),
                 null,
                 fallbackPublishYear,
-                true,
+                BookEnrichmentStatus.PENDING_RETRY,
+                BookEnrichmentStatus.PENDING_RETRY.toNeedsEnrichmentFlag(),
                 "CSV_FALLBACK"
         );
     }

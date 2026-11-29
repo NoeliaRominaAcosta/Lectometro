@@ -90,7 +90,7 @@ public class CatalogService {
             return found;
         }
 
-        // 3. Cache Miss: Si es ISBN sintético (SYNTH-*), no aplica llamada a OpenLibrary
+        // 3. Cache Miss: Si es ISBN sintético (SYNTH-*), su estado es NOT_APPLICABLE (no aplica llamada a OpenLibrary)
         OpenLibraryClient.ExternalBookMetadata meta;
         if (IsbnResolver.isSynthetic(isbn13)) {
             meta = new OpenLibraryClient.ExternalBookMetadata(
@@ -100,7 +100,8 @@ public class CatalogService {
                     List.of("Indie & Editions"),
                     null,
                     csvPublishYear,
-                    false,
+                    BookEnrichmentStatus.NOT_APPLICABLE,
+                    BookEnrichmentStatus.NOT_APPLICABLE.toNeedsEnrichmentFlag(),
                     "CSV_FALLBACK"
             );
         } else {
@@ -116,13 +117,13 @@ public class CatalogService {
                 meta.genres(),
                 meta.coverUrl(),
                 csvPublishYear != null ? csvPublishYear : meta.publishYear(),
-                meta.needsEnrichment(),
+                meta.enrichmentStatus().toNeedsEnrichmentFlag(),
                 meta.source(),
                 null
         );
 
-        // Solo cacheamos en Redis si no quedó pendiente de enriquecimiento por caída temporal
-        if (!saved.needsEnrichment()) {
+        // Solo cacheamos en Redis cuando el estado no es PENDING_RETRY (es decir, ENRICHED o NOT_APPLICABLE)
+        if (meta.enrichmentStatus() != BookEnrichmentStatus.PENDING_RETRY && !saved.needsEnrichment()) {
             cacheBookInRedis(cacheKey, saved);
         }
         return saved;

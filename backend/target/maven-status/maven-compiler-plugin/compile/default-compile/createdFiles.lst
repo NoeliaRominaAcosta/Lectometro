@@ -9,6 +9,7 @@ com\lectometro\readingwrapped\shared\UserContextResolver.class
 com\lectometro\readingwrapped\catalog\CatalogService$CoverUploadUrlResponse.class
 com\lectometro\readingwrapped\ingestion\ImportController$PresignedUrlRequest.class
 com\lectometro\readingwrapped\analytics\AnalyticsService$ShareLinkResponse.class
+com\lectometro\readingwrapped\catalog\BookEnrichmentStatus.class
 com\lectometro\readingwrapped\catalog\Book.class
 com\lectometro\readingwrapped\shared\GlobalExceptionHandler.class
 com\lectometro\readingwrapped\ingestion\ImportJobRepository$1$1.class
