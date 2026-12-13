@@ -17,6 +17,7 @@ import com.lectometro.readingwrapped.ingestion.ImportJobDto;
 import com.lectometro.readingwrapped.ingestion.ImportJobStatus;
 import com.lectometro.readingwrapped.ingestion.ParsedBookRow;
 import com.lectometro.readingwrapped.ingestion.StoryGraphCsvParser;
+import com.lectometro.readingwrapped.shared.AuthController;
 import com.lectometro.readingwrapped.shared.UserContextResolver;
 import java.io.StringReader;
 import java.lang.reflect.Method;
@@ -366,5 +367,73 @@ class CoreDomainTests {
         assertEquals("9789999999999", resolvedRare.isbn13());
         assertFalse(resolvedRare.needsEnrichment());
         assertEquals("CSV_FALLBACK", resolvedRare.source());
+    }
+
+    @Test
+    void testOpenLibraryDescriptionExtraction() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+
+        // 1. Campo "description" como objeto {"type": "/type/text", "value": "..."}
+        JsonNode nodeWithDescObj = mapper.readTree("""
+                {
+                  "title": "Dune",
+                  "description": { "type": "/type/text", "value": "A mythic and emotionally charged hero's journey." }
+                }
+                """);
+        assertEquals(
+                "A mythic and emotionally charged hero's journey.",
+                OpenLibraryClient.extractDescription(nodeWithDescObj));
+
+        // 2. Campo "notes" como String directo en /api/books?jscmd=data
+        JsonNode nodeWithNotes = mapper.readTree("""
+                {
+                  "title": "El camino de los reyes",
+                  "notes": " Primera entrega del Archivo de las Tormentas. "
+                }
+                """);
+        assertEquals(
+                "Primera entrega del Archivo de las Tormentas.",
+                OpenLibraryClient.extractDescription(nodeWithNotes));
+
+        // 3. Campo "excerpts" como arreglo [{"text": "..."}]
+        JsonNode nodeWithExcerpts = mapper.readTree("""
+                {
+                  "title": "La metamorfosis",
+                  "excerpts": [
+                    { "text": "Cuando Gregorio Samsa se despertó una mañana después de un sueño intranquilo..." }
+                  ]
+                }
+                """);
+        assertEquals(
+                "Cuando Gregorio Samsa se despertó una mañana después de un sueño intranquilo...",
+                OpenLibraryClient.extractDescription(nodeWithExcerpts));
+
+        // 4. Sin descripción, notas ni extractos -> null
+        JsonNode nodeEmpty = mapper.readTree("""
+                {
+                  "title": "Libro sin sinopsis"
+                }
+                """);
+        assertNull(OpenLibraryClient.extractDescription(nodeEmpty));
+    }
+
+    @Test
+    void testGuestSessionEndpointIssuanceAndVerification() {
+        new UserContextResolver("test-hmac-secret-key-2026");
+        AuthController authController = new AuthController(3600L);
+
+        // 1. Sin headers previos -> genera nuevo UUID aleatorio y emite sesión firmada + JWT
+        AuthController.GuestSessionResponse session1 = authController.createGuestSession(null, null);
+        assertNotNull(session1.userId());
+        assertNotEquals(UserContextResolver.DEFAULT_ANONYMOUS_USER, session1.userId());
+        assertEquals(3600L, session1.expiresInSeconds());
+
+        // Verificar que tanto el token Bearer como el signedGuestId resuelven al mismo userId
+        assertEquals(session1.userId(), UserContextResolver.resolveUserId(null, "Bearer " + session1.token()));
+        assertEquals(session1.userId(), UserContextResolver.resolveUserId(session1.signedGuestId(), null));
+
+        // 2. Si el cliente ya tenía un UUID o sesión firmada válida, conserva el mismo userId al renovar
+        AuthController.GuestSessionResponse renewed = authController.createGuestSession(session1.signedGuestId(), null);
+        assertEquals(session1.userId(), renewed.userId());
     }
 }

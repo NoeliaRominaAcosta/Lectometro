@@ -84,6 +84,14 @@ public class UserContextResolver {
         return uuidStr + "." + signature;
     }
 
+    public static String createSignedJwt(UUID userId, long ttlSeconds) {
+        return createSignedJwt(userId, ttlSeconds, configuredJwtSecret);
+    }
+
+    public static String createSignedGuestSession(UUID userId) {
+        return createSignedGuestSession(userId, configuredJwtSecret);
+    }
+
     private static UUID verifyAndExtractJwtUserId(
             String headerB64, String payloadB64, String signatureB64, String secret) {
         String signingInput = headerB64 + "." + payloadB64;

@@ -122,9 +122,11 @@ public class OpenLibraryClient {
         String coverUrl = bookNode.path("cover").path("large").asText(
                 "https://covers.openlibrary.org/b/isbn/" + isbn13 + "-L.jpg");
 
+        String description = extractDescription(bookNode);
+
         return new ExternalBookMetadata(
                 title,
-                null,
+                description,
                 pages,
                 genres,
                 coverUrl,
@@ -133,6 +135,64 @@ public class OpenLibraryClient {
                 BookEnrichmentStatus.ENRICHED.toNeedsEnrichmentFlag(),
                 "OPEN_LIBRARY"
         );
+    }
+
+    public static String extractDescription(JsonNode bookNode) {
+        if (bookNode == null || bookNode.isMissingNode() || bookNode.isNull()) {
+            return null;
+        }
+
+        // 1. "description": puede venir como String o como objeto {"type": "/type/text", "value": "..."}
+        String desc = extractTextOrValue(bookNode.path("description"));
+        if (StringUtils.hasText(desc)) {
+            return desc.trim();
+        }
+
+        // 2. "notes": en /api/books?jscmd=data suele venir como String o {"type": "/type/text", "value": "..."}
+        String notes = extractTextOrValue(bookNode.path("notes"));
+        if (StringUtils.hasText(notes)) {
+            return notes.trim();
+        }
+
+        // 3. "excerpts": array de objetos [{"text": "...", "comment": "..."}]
+        JsonNode excerptsNode = bookNode.path("excerpts");
+        if (excerptsNode.isArray()) {
+            for (JsonNode excerpt : excerptsNode) {
+                String text = extractTextOrValue(excerpt.path("text"));
+                if (!StringUtils.hasText(text)) {
+                    text = extractTextOrValue(excerpt);
+                }
+                if (StringUtils.hasText(text)) {
+                    return text.trim();
+                }
+            }
+        }
+
+        // 4. "subtitle": fallback si no hay description, notes ni excerpts
+        String subtitle = extractTextOrValue(bookNode.path("subtitle"));
+        if (StringUtils.hasText(subtitle)) {
+            return subtitle.trim();
+        }
+
+        return null;
+    }
+
+    private static String extractTextOrValue(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        if (node.isTextual()) {
+            return node.asText();
+        }
+        if (node.isObject()) {
+            if (node.hasNonNull("value") && node.get("value").isTextual()) {
+                return node.get("value").asText();
+            }
+            if (node.hasNonNull("text") && node.get("text").isTextual()) {
+                return node.get("text").asText();
+            }
+        }
+        return null;
     }
 
     @SuppressWarnings("unused")
