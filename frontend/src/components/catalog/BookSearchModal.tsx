@@ -1,32 +1,30 @@
 import React, { useEffect, useState } from 'react';
 import { BookDto, searchCatalogBooks } from '../../api/wrappedClient';
-import { BookOpen, PlusCircle, Search, X } from 'lucide-react';
+import { BookCheck, BookOpen, PlusCircle, Search, X } from 'lucide-react';
 
 interface BookSearchModalProps {
   onClose: () => void;
+  onSelectBook: (book: BookDto) => void;
   onCreateNewBook: (initialQuery: string) => void;
 }
 
 export const BookSearchModal: React.FC<BookSearchModalProps> = ({
   onClose,
+  onSelectBook,
   onCreateNewBook,
 }) => {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<BookDto[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [searchError, setSearchError] = useState<string | null>(null);
 
   useEffect(() => {
     const trimmed = query.trim();
-    if (trimmed.length < 2) {
-      setResults([]);
-      setSearchError(null);
-      return;
-    }
-
     let active = true;
     setLoading(true);
     setSearchError(null);
+
+    const delayMs = trimmed.length === 0 ? 0 : 300;
     const timer = setTimeout(async () => {
       try {
         const found = await searchCatalogBooks(trimmed);
@@ -47,7 +45,7 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
           setLoading(false);
         }
       }
-    }, 300);
+    }, delayMs);
 
     return () => {
       active = false;
@@ -55,13 +53,20 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
     };
   }, [query]);
 
+  const trimmedQuery = query.trim();
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
       <div className="w-full max-w-md rounded-3xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="mb-4 flex items-center justify-between">
-          <h3 className="text-lg font-bold text-white">
-            Catálogo Comunitario
-          </h3>
+          <div>
+            <h3 className="text-lg font-bold text-white">
+              Catálogo Comunitario
+            </h3>
+            <p className="text-[11px] text-slate-400">
+              Selecciona un libro existente para marcarlo como leído o da de alta uno nuevo.
+            </p>
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -82,10 +87,20 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
           />
         </div>
 
-        <div className="mt-4 max-h-64 space-y-2 overflow-y-auto">
+        {!loading && !searchError && results.length > 0 && (
+          <p className="mt-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            {trimmedQuery
+              ? `Resultados (${results.length})`
+              : `Recientes en el catálogo (${results.length})`}
+          </p>
+        )}
+
+        <div className="mt-2 max-h-64 space-y-2 overflow-y-auto">
           {loading && (
             <p className="py-4 text-center text-xs text-slate-400">
-              Buscando en catálogo local...
+              {trimmedQuery
+                ? 'Buscando en catálogo comunitario...'
+                : 'Cargando catálogo comunitario...'}
             </p>
           )}
 
@@ -95,14 +110,16 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
             </div>
           )}
 
-          {!loading && !searchError && results.length === 0 && query.trim().length >= 2 && (
+          {!loading && !searchError && results.length === 0 && (
             <div className="rounded-2xl border border-dashed border-slate-800 p-5 text-center">
               <p className="text-xs text-slate-400">
-                No encontramos &ldquo;{query}&rdquo; en el catálogo local.
+                {trimmedQuery
+                  ? `No encontramos "${trimmedQuery}" en el catálogo comunitario.`
+                  : 'Aún no hay libros en el catálogo comunitario.'}
               </p>
               <button
                 type="button"
-                onClick={() => onCreateNewBook(query)}
+                onClick={() => onCreateNewBook(trimmedQuery)}
                 className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
               >
                 <PlusCircle className="h-4 w-4" />
@@ -112,43 +129,47 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
           )}
 
           {results.map((book) => (
-            <div
+            <button
               key={book.id}
-              className="flex items-center gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3"
+              type="button"
+              onClick={() => onSelectBook(book)}
+              className="group flex w-full items-center gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-left transition hover:border-indigo-500/60 hover:bg-slate-950"
             >
               {book.coverUrl ? (
                 <img
                   src={book.coverUrl}
                   alt={book.title}
-                  className="h-12 w-9 rounded object-cover"
+                  className="h-12 w-9 shrink-0 rounded object-cover"
                 />
               ) : (
-                <div className="flex h-12 w-9 items-center justify-center rounded bg-slate-800 text-slate-400">
+                <div className="flex h-12 w-9 shrink-0 items-center justify-center rounded bg-slate-800 text-slate-400">
                   <BookOpen className="h-4 w-4" />
                 </div>
               )}
               <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-semibold text-white">
+                <p className="truncate text-sm font-semibold text-white group-hover:text-indigo-200">
                   {book.title}
                 </p>
                 <p className="truncate text-xs text-slate-400">
-                  {book.author} ·{' '}
+                  {book.author}
+                  {book.pageCount ? ` · ${book.pageCount} págs.` : ''} ·{' '}
                   <span className="font-mono text-[10px] text-indigo-400">
                     {book.isbn13}
                   </span>
                 </p>
               </div>
-              <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300">
-                {book.source}
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-500/15 px-2.5 py-1 text-[11px] font-semibold text-indigo-300 ring-1 ring-indigo-500/30 transition group-hover:bg-indigo-600 group-hover:text-white">
+                <BookCheck className="h-3.5 w-3.5" />
+                Leído
               </span>
-            </div>
+            </button>
           ))}
         </div>
 
         <div className="mt-4 border-t border-slate-800 pt-4">
           <button
             type="button"
-            onClick={() => onCreateNewBook(query)}
+            onClick={() => onCreateNewBook(trimmedQuery)}
             className="flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-950/30 py-2.5 text-xs font-semibold text-indigo-300 hover:bg-indigo-950/60"
           >
             <PlusCircle className="h-4 w-4" />

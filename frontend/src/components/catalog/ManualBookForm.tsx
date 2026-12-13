@@ -11,6 +11,7 @@ import { ImagePlus, Loader2, Save, X } from 'lucide-react';
 
 interface ManualBookFormProps {
   initialTitle?: string;
+  initialBook?: BookDto | null;
   defaultYear?: number;
   onClose: () => void;
   onCreated: (book: BookDto, markedAsRead: boolean, readYear?: number) => void;
@@ -34,17 +35,30 @@ function getInitialDateRead(defaultYear?: number): string {
 
 export const ManualBookForm: React.FC<ManualBookFormProps> = ({
   initialTitle = '',
+  initialBook = null,
   defaultYear,
   onClose,
   onCreated,
 }) => {
-  const [title, setTitle] = useState(initialTitle);
-  const [author, setAuthor] = useState('');
-  const [isbn, setIsbn] = useState('');
-  const [description, setDescription] = useState('');
-  const [pageCount, setPageCount] = useState('');
-  const [publishYear, setPublishYear] = useState('');
-  const [genresText, setGenresText] = useState('Fiction, Indie');
+  const isExistingBook = Boolean(initialBook);
+  const initialIsbn =
+    initialBook?.isbn13 && !initialBook.isbn13.startsWith('SYNTH-')
+      ? initialBook.isbn13
+      : '';
+
+  const [title, setTitle] = useState(initialBook?.title ?? initialTitle);
+  const [author, setAuthor] = useState(initialBook?.author ?? '');
+  const [isbn, setIsbn] = useState(initialIsbn);
+  const [description, setDescription] = useState(initialBook?.description ?? '');
+  const [pageCount, setPageCount] = useState(
+    initialBook?.pageCount ? String(initialBook.pageCount) : ''
+  );
+  const [publishYear, setPublishYear] = useState(
+    initialBook?.publishYear ? String(initialBook.publishYear) : ''
+  );
+  const [genresText, setGenresText] = useState(
+    initialBook?.genres?.length ? initialBook.genres.join(', ') : 'Fiction, Indie'
+  );
   const [coverFile, setCoverFile] = useState<File | null>(null);
   const [markAsRead, setMarkAsRead] = useState(true);
   const [dateRead, setDateRead] = useState(() => getInitialDateRead(defaultYear));
@@ -61,12 +75,17 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
     setSubmitting(true);
 
     try {
-      let publicCoverUrl: string | undefined;
+      let publicCoverUrl: string | undefined =
+        initialBook?.coverUrl || undefined;
 
       // 1. Si el usuario adjuntó imagen, la comprimimos respetando el MIME real y límite <= 1 MB
       if (coverFile) {
         const { blob, contentType } = await compressCoverImageToWebp(coverFile);
-        const presign = await requestCoverUploadUrl(contentType, blob.size);
+        const presign = await requestCoverUploadUrl(
+          contentType,
+          blob.size,
+          initialBook?.id
+        );
         await uploadBinaryToS3(presign.uploadUrl, blob, contentType);
         publicCoverUrl = presign.publicCoverUrl;
       }
@@ -129,9 +148,18 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
         className="max-h-[90vh] w-full max-w-md space-y-3.5 overflow-y-auto rounded-3xl border border-slate-800 bg-slate-900 p-6 shadow-2xl"
       >
         <div className="flex items-center justify-between">
-          <h3 className="text-lg font-bold text-white">
-            Alta Manual en Catálogo Comunitario
-          </h3>
+          <div>
+            <h3 className="text-lg font-bold text-white">
+              {isExistingBook
+                ? 'Registrar Lectura del Catálogo'
+                : 'Alta Manual en Catálogo Comunitario'}
+            </h3>
+            {isExistingBook && initialBook && (
+              <p className="text-[11px] text-indigo-300">
+                Libro existente ({initialBook.isbn13}) · Los datos faltantes se completarán sin duplicar el registro.
+              </p>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -163,10 +191,13 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
           <input
             type="text"
             required
+            readOnly={isExistingBook}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="Ej: Nuestra parte de noche"
-            className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            className={`mt-1 w-full rounded-xl border border-slate-700 px-3 py-2 text-sm text-white ${
+              isExistingBook ? 'bg-slate-900 text-slate-300' : 'bg-slate-950'
+            }`}
           />
           {fieldErrors.title && (
             <p className="mt-1 text-[11px] text-rose-400">{fieldErrors.title}</p>
@@ -180,10 +211,13 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
           <input
             type="text"
             required
+            readOnly={isExistingBook}
             value={author}
             onChange={(e) => setAuthor(e.target.value)}
             placeholder="Ej: Mariana Enriquez"
-            className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            className={`mt-1 w-full rounded-xl border border-slate-700 px-3 py-2 text-sm text-white ${
+              isExistingBook ? 'bg-slate-900 text-slate-300' : 'bg-slate-950'
+            }`}
           />
           {fieldErrors.author && (
             <p className="mt-1 text-[11px] text-rose-400">{fieldErrors.author}</p>
@@ -197,10 +231,19 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
             </label>
             <input
               type="text"
+              readOnly={isExistingBook && Boolean(initialIsbn)}
               value={isbn}
               onChange={(e) => setIsbn(e.target.value)}
-              placeholder="Vacío = SYNTH-..."
-              className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              placeholder={
+                isExistingBook && !initialIsbn
+                  ? initialBook?.isbn13 || 'SYNTH-...'
+                  : 'Vacío = SYNTH-...'
+              }
+              className={`mt-1 w-full rounded-xl border border-slate-700 px-3 py-2 text-xs text-white ${
+                isExistingBook && Boolean(initialIsbn)
+                  ? 'bg-slate-900 text-slate-300'
+                  : 'bg-slate-950'
+              }`}
             />
           </div>
           <div>
@@ -332,12 +375,14 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
           {submitting ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" />
-              Guardando en Catálogo Global...
+              {isExistingBook
+                ? 'Registrando Lectura...'
+                : 'Guardando en Catálogo Global...'}
             </>
           ) : (
             <>
               <Save className="h-4 w-4" />
-              Guardar Libro
+              {isExistingBook ? 'Guardar Lectura' : 'Guardar Libro'}
             </>
           )}
         </button>

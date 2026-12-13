@@ -4,6 +4,7 @@ import { StoryDeck } from './components/stories/StoryDeck';
 import { BookSearchModal } from './components/catalog/BookSearchModal';
 import { ManualBookForm } from './components/catalog/ManualBookForm';
 import {
+  BookDto,
   ensureGuestSession,
   getOrCreateAnonymousUserId,
 } from './api/wrappedClient';
@@ -15,6 +16,9 @@ export const App: React.FC = () => {
   const [viewMode, setViewMode] = useState<'HOME' | 'WRAPPED'>('HOME');
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [manualTitleSeed, setManualTitleSeed] = useState<string | null>(null);
+  const [selectedCatalogBook, setSelectedCatalogBook] = useState<BookDto | null>(
+    null
+  );
   const [wrappedRefreshKey, setWrappedRefreshKey] = useState(0);
   const [guestId, setGuestId] = useState<string>(() =>
     getOrCreateAnonymousUserId()
@@ -161,20 +165,31 @@ export const App: React.FC = () => {
       {showSearchModal && (
         <BookSearchModal
           onClose={() => setShowSearchModal(false)}
+          onSelectBook={(book) => {
+            setShowSearchModal(false);
+            setSelectedCatalogBook(book);
+            setManualTitleSeed(null);
+          }}
           onCreateNewBook={(seed) => {
             setShowSearchModal(false);
+            setSelectedCatalogBook(null);
             setManualTitleSeed(seed);
           }}
         />
       )}
 
-      {manualTitleSeed !== null && (
+      {(manualTitleSeed !== null || selectedCatalogBook !== null) && (
         <ManualBookForm
-          initialTitle={manualTitleSeed}
+          initialTitle={manualTitleSeed ?? ''}
+          initialBook={selectedCatalogBook}
           defaultYear={selectedYear}
-          onClose={() => setManualTitleSeed(null)}
+          onClose={() => {
+            setManualTitleSeed(null);
+            setSelectedCatalogBook(null);
+          }}
           onCreated={(_book, markedAsRead, readYear) => {
             setManualTitleSeed(null);
+            setSelectedCatalogBook(null);
             if (markedAsRead) {
               if (readYear) {
                 setSelectedYear(readYear);

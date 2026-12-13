@@ -1,5 +1,5 @@
-import React, { useEffect, useReducer, useRef } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import React, { useEffect, useReducer, useRef, useState } from 'react';
+import { AnimatePresence, motion, PanInfo } from 'framer-motion';
 import {
   fetchSharedWrapped,
   fetchWrappedByYear,
@@ -9,10 +9,21 @@ import { SlideSummary } from './SlideSummary';
 import { SlideGenres } from './SlideGenres';
 import { SlideArchetype } from './SlideArchetype';
 import { captureAndShareCard } from '../../utils/shareCard';
-import { ChevronLeft, ChevronRight, Loader2, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Loader2, Pause, X } from 'lucide-react';
 
 const TOTAL_SLIDES = 3;
 const SLIDE_DURATION_MS = 8000;
+const TAP_MAX_DURATION_MS = 220;
+const TAP_MAX_MOVEMENT_PX = 12;
+const SWIPE_OFFSET_THRESHOLD_PX = 50;
+const SWIPE_VELOCITY_THRESHOLD = 300;
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(
+    target.closest('button, a, input, select, textarea, [data-no-story-tap]')
+  );
+}
 
 type DeckState =
   | { phase: 'LOADING_DATA' }
@@ -115,13 +126,24 @@ export const StoryDeck: React.FC<StoryDeckProps> = ({
   onClose,
 }) => {
   const [state, dispatch] = useReducer(deckReducer, { phase: 'LOADING_DATA' });
+  const [slideProgressPct, setSlideProgressPct] = useState(0);
+
   const cardRef = useRef<HTMLDivElement>(null);
+  const elapsedMsRef = useRef(0);
+  const pointerStartRef = useRef<{ x: number; y: number; time: number } | null>(
+    null
+  );
+  const didDragRef = useRef(false);
+
+  const currentSlideIndex = 'slideIndex' in state ? state.slideIndex : -1;
 
   useEffect(() => {
     let active = true;
     let asyncRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
     dispatch({ type: 'START_LOADING' });
+    elapsedMsRef.current = 0;
+    setSlideProgressPct(0);
 
     const load = async () => {
       try {
@@ -166,17 +188,123 @@ export const StoryDeck: React.FC<StoryDeckProps> = ({
     };
   }, [year, shareToken, refreshKey]);
 
-  // Auto-avance temporizado mientras está en PLAYING_SLIDE
+  // Reiniciar el progreso al cambiar de diapositiva
+  useEffect(() => {
+    elapsedMsRef.current = 0;
+    setSlideProgressPct(0);
+  }, [currentSlideIndex]);
+
+  // Auto-avance y barra animada sincronizada con PAUSED_BY_HOLD
   useEffect(() => {
     if (state.phase !== 'PLAYING_SLIDE') return;
-    if (state.slideIndex === TOTAL_SLIDES - 1) return; // En la tarjeta final no cerramos automáticamente
+    if (state.slideIndex >= TOTAL_SLIDES - 1) {
+      setSlideProgressPct(100);
+      return;
+    }
 
-    const timer = setTimeout(() => {
-      dispatch({ type: 'NEXT_SLIDE' });
-    }, SLIDE_DURATION_MS);
+    let rafId = 0;
+    let lastTimestamp = performance.now();
 
-    return () => clearTimeout(timer);
-  }, [state]);
+    const tick = (now: number) => {
+      const delta = now - lastTimestamp;
+      lastTimestamp = now;
+      elapsedMsRef.current += delta;
+
+      const pct = Math.min(100, (elapsedMsRef.current / SLIDE_DURATION_MS) * 100);
+      setSlideProgressPct(pct);
+
+      if (elapsedMsRef.current >= SLIDE_DURATION_MS) {
+        dispatch({ type: 'NEXT_SLIDE' });
+        return;
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [state.phase, currentSlideIndex]);
+
+  // Navegación por teclado (accesibilidad desktop)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowRight') {
+        dispatch({ type: 'NEXT_SLIDE' });
+      } else if (e.key === 'ArrowLeft') {
+        dispatch({ type: 'PREV_SLIDE' });
+      } else if (e.key === 'Escape' && onClose) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isInteractiveTarget(e.target)) return;
+    didDragRef.current = false;
+    pointerStartRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      time: performance.now(),
+    };
+    dispatch({ type: 'PAUSE' });
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = pointerStartRef.current;
+    pointerStartRef.current = null;
+    dispatch({ type: 'RESUME' });
+
+    if (!start || didDragRef.current || isInteractiveTarget(e.target)) {
+      didDragRef.current = false;
+      return;
+    }
+
+    const dt = performance.now() - start.time;
+    const dx = Math.abs(e.clientX - start.x);
+    const dy = Math.abs(e.clientY - start.y);
+
+    if (dt <= TAP_MAX_DURATION_MS && dx <= TAP_MAX_MOVEMENT_PX && dy <= TAP_MAX_MOVEMENT_PX) {
+      const rect = cardRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const relativeX = e.clientX - rect.left;
+      if (relativeX < rect.width * 0.3) {
+        dispatch({ type: 'PREV_SLIDE' });
+      } else if (currentSlideIndex < TOTAL_SLIDES - 1) {
+        dispatch({ type: 'NEXT_SLIDE' });
+      }
+    }
+  };
+
+  const handlePointerCancelOrLeave = () => {
+    pointerStartRef.current = null;
+    dispatch({ type: 'RESUME' });
+  };
+
+  const handleDragEnd = (
+    _event: MouseEvent | TouchEvent | PointerEvent,
+    info: PanInfo
+  ) => {
+    pointerStartRef.current = null;
+    dispatch({ type: 'RESUME' });
+
+    if (
+      info.offset.x < -SWIPE_OFFSET_THRESHOLD_PX ||
+      info.velocity.x < -SWIPE_VELOCITY_THRESHOLD
+    ) {
+      if (currentSlideIndex < TOTAL_SLIDES - 1) {
+        dispatch({ type: 'NEXT_SLIDE' });
+      }
+    } else if (
+      info.offset.x > SWIPE_OFFSET_THRESHOLD_PX ||
+      info.velocity.x > SWIPE_VELOCITY_THRESHOLD
+    ) {
+      if (currentSlideIndex > 0) {
+        dispatch({ type: 'PREV_SLIDE' });
+      }
+    }
+  };
 
   const handleExportImage = async (shareUrl: string) => {
     if (!cardRef.current || !('data' in state)) return;
@@ -222,25 +350,44 @@ export const StoryDeck: React.FC<StoryDeckProps> = ({
     <div className="relative mx-auto w-full max-w-sm select-none">
       <div
         ref={cardRef}
-        onPointerDown={() => dispatch({ type: 'PAUSE' })}
-        onPointerUp={() => dispatch({ type: 'RESUME' })}
-        className="relative flex h-[640px] w-full flex-col overflow-hidden rounded-3xl border border-slate-800 bg-gradient-to-br from-slate-900 via-slate-950 to-indigo-950 shadow-2xl"
+        onPointerDown={handlePointerDown}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancelOrLeave}
+        onPointerLeave={handlePointerCancelOrLeave}
+        className="relative flex h-[640px] w-full touch-pan-y flex-col overflow-hidden rounded-3xl border border-slate-800 bg-gradient-to-br from-slate-900 via-slate-950 to-indigo-950 shadow-2xl"
       >
-        {/* Barras superiores tipo Stories */}
+        {/* Barras superiores tipo Stories con progreso animado */}
         <div className="z-20 flex gap-1.5 px-4 pt-4">
-          {Array.from({ length: TOTAL_SLIDES }).map((_, idx) => (
-            <div
-              key={idx}
-              className="h-1 flex-1 overflow-hidden rounded-full bg-slate-800"
-            >
+          {Array.from({ length: TOTAL_SLIDES }).map((_, idx) => {
+            const widthPct =
+              idx < slideIndex
+                ? 100
+                : idx === slideIndex
+                ? slideIndex === TOTAL_SLIDES - 1
+                  ? 100
+                  : slideProgressPct
+                : 0;
+            return (
               <div
-                className={`h-full rounded-full transition-all duration-300 ${
-                  idx <= slideIndex ? 'w-full bg-indigo-400' : 'w-0'
-                }`}
-              />
-            </div>
-          ))}
+                key={idx}
+                className="h-1 flex-1 overflow-hidden rounded-full bg-slate-800"
+              >
+                <div
+                  className="h-full rounded-full bg-indigo-400"
+                  style={{ width: `${widthPct}%` }}
+                />
+              </div>
+            );
+          })}
         </div>
+
+        {/* Indicador de pausa al mantener presionado */}
+        {state.phase === 'PAUSED_BY_HOLD' && (
+          <div className="pointer-events-none absolute left-4 top-8 z-30 inline-flex items-center gap-1 rounded-full bg-slate-900/80 px-2.5 py-1 text-[10px] font-semibold text-slate-300">
+            <Pause className="h-3 w-3 text-indigo-400" />
+            Pausado
+          </div>
+        )}
 
         {/* Botón cerrar */}
         {onClose && (
@@ -253,16 +400,23 @@ export const StoryDeck: React.FC<StoryDeckProps> = ({
           </button>
         )}
 
-        {/* Contenido animado con Framer Motion */}
+        {/* Contenido animado con Framer Motion (Tap + Swipe horizontal) */}
         <div className="relative flex-1 overflow-hidden">
           <AnimatePresence mode="wait">
             <motion.div
               key={slideIndex}
+              drag="x"
+              dragConstraints={{ left: 0, right: 0 }}
+              dragElastic={0.2}
+              onDragStart={() => {
+                didDragRef.current = true;
+              }}
+              onDragEnd={handleDragEnd}
               initial={{ opacity: 0, x: 40 }}
               animate={{ opacity: 1, x: 0 }}
               exit={{ opacity: 0, x: -40 }}
               transition={{ duration: 0.25 }}
-              className="h-full w-full"
+              className="h-full w-full cursor-grab active:cursor-grabbing"
             >
               {slideIndex === 0 && <SlideSummary data={data} />}
               {slideIndex === 1 && <SlideGenres data={data} />}

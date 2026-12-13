@@ -1,7 +1,8 @@
-import React, { useCallback, useReducer } from 'react';
+import React, { useCallback, useReducer, useState } from 'react';
 import { computeFileSha256 } from '../../utils/fileHash';
 import {
   ApiProblemError,
+  ImportJobStatusResponse,
   requestCsvPresignedUrl,
   RowErrorDetail,
   uploadBinaryToS3,
@@ -9,6 +10,7 @@ import {
 import { ProgressBar } from './ProgressBar';
 import {
   AlertTriangle,
+  CheckCircle2,
   FileSpreadsheet,
   RotateCcw,
   Sparkles,
@@ -17,33 +19,55 @@ import {
 
 const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 
+type SourceFormat = 'AUTO' | 'GOODREADS' | 'STORYGRAPH';
+
 type UploaderState =
-  | { phase: 'IDLE'; sourceFormat: 'GOODREADS' | 'STORYGRAPH' }
-  | { phase: 'COMPUTING_HASH'; file: File; sourceFormat: 'GOODREADS' | 'STORYGRAPH' }
+  | { phase: 'IDLE'; sourceFormat: SourceFormat }
+  | { phase: 'COMPUTING_HASH'; file: File; sourceFormat: SourceFormat }
   | {
       phase: 'REQUESTING_PRESIGNED_URL';
       file: File;
       sha256: string;
-      sourceFormat: 'GOODREADS' | 'STORYGRAPH';
+      sourceFormat: SourceFormat;
     }
   | { phase: 'UPLOADING_TO_S3'; file: File; jobId: string }
-  | { phase: 'POLLING_STATUS'; jobId: string; fileName: string }
-  | { phase: 'READY_SUCCESS'; jobId: string }
-  | { phase: 'READY_WITH_WARNINGS'; jobId: string; warnings: RowErrorDetail[] }
+  | {
+      phase: 'POLLING_STATUS';
+      jobId: string;
+      fileName: string;
+      resumedFromConflict: boolean;
+    }
+  | { phase: 'READY_SUCCESS'; jobId: string; processedRows: number }
+  | {
+      phase: 'READY_WITH_WARNINGS';
+      jobId: string;
+      processedRows: number;
+      warnings: RowErrorDetail[];
+    }
   | { phase: 'ERROR'; message: string };
 
 type UploaderAction =
-  | { type: 'SET_FORMAT'; format: 'GOODREADS' | 'STORYGRAPH' }
-  | { type: 'START_HASH'; file: File; format: 'GOODREADS' | 'STORYGRAPH' }
+  | { type: 'SET_FORMAT'; format: SourceFormat }
+  | { type: 'START_HASH'; file: File; format: SourceFormat }
   | {
       type: 'HASH_READY';
       file: File;
       sha256: string;
-      format: 'GOODREADS' | 'STORYGRAPH';
+      format: SourceFormat;
     }
   | { type: 'START_S3_UPLOAD'; file: File; jobId: string }
-  | { type: 'START_POLLING'; jobId: string; fileName: string }
-  | { type: 'IMPORT_FINISHED'; jobId: string; warnings: RowErrorDetail[] }
+  | {
+      type: 'START_POLLING';
+      jobId: string;
+      fileName: string;
+      resumedFromConflict: boolean;
+    }
+  | {
+      type: 'IMPORT_FINISHED';
+      jobId: string;
+      processedRows: number;
+      warnings: RowErrorDetail[];
+    }
   | { type: 'FAIL'; message: string }
   | { type: 'RESET' };
 
@@ -78,27 +102,61 @@ function uploaderReducer(
         phase: 'POLLING_STATUS',
         jobId: action.jobId,
         fileName: action.fileName,
+        resumedFromConflict: action.resumedFromConflict,
       };
     case 'IMPORT_FINISHED':
       if (action.warnings.length > 0) {
         return {
           phase: 'READY_WITH_WARNINGS',
           jobId: action.jobId,
+          processedRows: action.processedRows,
           warnings: action.warnings,
         };
       }
-      return { phase: 'READY_SUCCESS', jobId: action.jobId };
+      return {
+        phase: 'READY_SUCCESS',
+        jobId: action.jobId,
+        processedRows: action.processedRows,
+      };
     case 'FAIL':
       return { phase: 'ERROR', message: action.message };
     case 'RESET':
       return {
         phase: 'IDLE',
         sourceFormat:
-          'sourceFormat' in state ? state.sourceFormat : 'GOODREADS',
+          'sourceFormat' in state ? state.sourceFormat : 'AUTO',
       };
     default:
       return state;
   }
+}
+
+async function detectCsvFormatFromHeader(
+  file: File,
+  selectedFormat: SourceFormat
+): Promise<SourceFormat> {
+  if (selectedFormat !== 'AUTO') {
+    return selectedFormat;
+  }
+  try {
+    const sample = await file.slice(0, 4096).text();
+    const firstLine = sample.split(/\r?\n/, 1)[0] || '';
+    if (
+      firstLine.includes('Read Status') ||
+      firstLine.includes('ISBN/UID')
+    ) {
+      return 'STORYGRAPH';
+    }
+    if (
+      firstLine.includes('Exclusive Shelf') ||
+      firstLine.includes('Book Id')
+    ) {
+      return 'GOODREADS';
+    }
+  } catch {
+    // Fallback a AUTO si no se puede leer la cabecera en cliente
+  }
+  return file.name.toLowerCase().includes('storygraph') ? 'STORYGRAPH' : 'AUTO';
 }
 
 interface CsvDropzoneProps {
@@ -108,17 +166,26 @@ interface CsvDropzoneProps {
 export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
   const [state, dispatch] = useReducer(uploaderReducer, {
     phase: 'IDLE',
-    sourceFormat: 'GOODREADS',
+    sourceFormat: 'AUTO',
   });
+  const [isDragging, setIsDragging] = useState(false);
 
   const handleFileSelected = async (file: File) => {
     const currentFormat =
-      'sourceFormat' in state ? state.sourceFormat : 'GOODREADS';
+      'sourceFormat' in state ? state.sourceFormat : 'AUTO';
 
     if (!file.name.toLowerCase().endsWith('.csv')) {
       dispatch({
         type: 'FAIL',
         message: 'Solo se permiten archivos con extensión .csv',
+      });
+      return;
+    }
+
+    if (file.size === 0) {
+      dispatch({
+        type: 'FAIL',
+        message: 'El archivo CSV está vacío (0 bytes). Selecciona una exportación válida.',
       });
       return;
     }
@@ -132,12 +199,10 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
     }
 
     try {
-      // Auto-detectar formato si el nombre menciona storygraph
-      const detectedFormat: 'GOODREADS' | 'STORYGRAPH' = file.name
-        .toLowerCase()
-        .includes('storygraph')
-        ? 'STORYGRAPH'
-        : currentFormat;
+      const detectedFormat = await detectCsvFormatFromHeader(
+        file,
+        currentFormat
+      );
 
       dispatch({ type: 'START_HASH', file, format: detectedFormat });
       const sha256 = await computeFileSha256(file);
@@ -169,6 +234,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
         type: 'START_POLLING',
         jobId: data.jobId,
         fileName: file.name,
+        resumedFromConflict: conflict,
       });
     } catch (err) {
       let message = 'Error inesperado al iniciar la importación';
@@ -187,14 +253,62 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
     }
   };
 
+  const handleDragEnter = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isDragging) {
+      setIsDragging(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      return;
+    }
+    setIsDragging(false);
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    const droppedFile = e.dataTransfer.files?.[0];
+    if (droppedFile) {
+      handleFileSelected(droppedFile);
+    }
+  };
+
   const handlePollingComplete = useCallback(
-    (warnings: RowErrorDetail[]) => {
+    (job: ImportJobStatusResponse) => {
       if (state.phase !== 'POLLING_STATUS') return;
+      const warnings = job.errors || [];
+
+      // Si el backend terminó COMPLETED pero no se importó ninguna lectura válida (processedRows === 0),
+      // evitamos redirigir al Wrapped (daría 404) y mostramos un mensaje claro al usuario.
+      if (job.processedRows === 0) {
+        dispatch({
+          type: 'FAIL',
+          message:
+            'El CSV se procesó correctamente, pero no se encontraron libros en estado "read" con una fecha de lectura válida.',
+        });
+        return;
+      }
+
       dispatch({
         type: 'IMPORT_FINISHED',
         jobId: state.jobId,
+        processedRows: job.processedRows,
         warnings,
       });
+
       if (warnings.length === 0) {
         onOpenWrapped();
       }
@@ -211,7 +325,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
       {/* Selector de formato origen */}
       {state.phase === 'IDLE' && (
         <div className="flex rounded-xl bg-slate-900 p-1 ring-1 ring-slate-800">
-          {(['GOODREADS', 'STORYGRAPH'] as const).map((fmt) => (
+          {(['AUTO', 'GOODREADS', 'STORYGRAPH'] as const).map((fmt) => (
             <button
               key={fmt}
               type="button"
@@ -222,20 +336,42 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {fmt === 'GOODREADS' ? 'Goodreads CSV' : 'The StoryGraph CSV'}
+              {fmt === 'AUTO'
+                ? 'Auto-detectar'
+                : fmt === 'GOODREADS'
+                ? 'Goodreads'
+                : 'StoryGraph'}
             </button>
           ))}
         </div>
       )}
 
-      {/* Zona de carga Drag & Drop */}
+      {/* Zona de carga Drag & Drop real */}
       {state.phase === 'IDLE' && (
-        <label className="group flex cursor-pointer flex-col items-center justify-center rounded-3xl border-2 border-dashed border-slate-700 bg-slate-900/60 p-8 text-center transition hover:border-indigo-500 hover:bg-slate-900">
-          <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-500/10 text-indigo-400 transition group-hover:scale-110 group-hover:bg-indigo-500/20">
+        <label
+          onDragEnter={handleDragEnter}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          className={`group flex cursor-pointer flex-col items-center justify-center rounded-3xl border-2 border-dashed p-8 text-center transition ${
+            isDragging
+              ? 'scale-[1.01] border-indigo-400 bg-indigo-950/40 shadow-lg shadow-indigo-500/10'
+              : 'border-slate-700 bg-slate-900/60 hover:border-indigo-500 hover:bg-slate-900'
+          }`}
+        >
+          <div
+            className={`mb-4 flex h-16 w-16 items-center justify-center rounded-2xl transition ${
+              isDragging
+                ? 'scale-110 bg-indigo-500/30 text-indigo-300'
+                : 'bg-indigo-500/10 text-indigo-400 group-hover:scale-110 group-hover:bg-indigo-500/20'
+            }`}
+          >
             <UploadCloud className="h-8 w-8" />
           </div>
           <p className="text-base font-semibold text-slate-100">
-            Sube tu historial de lectura (.csv)
+            {isDragging
+              ? 'Suelta aquí tu archivo CSV'
+              : 'Arrastra o sube tu historial de lectura (.csv)'}
           </p>
           <p className="mt-1 text-xs text-slate-400">
             Subida directa a S3 con validación SHA-256 en el navegador (máx. 5 MB)
@@ -247,6 +383,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) handleFileSelected(f);
+              e.target.value = '';
             }}
           />
         </label>
@@ -273,9 +410,43 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
       {state.phase === 'POLLING_STATUS' && (
         <ProgressBar
           jobId={state.jobId}
+          resumedFromConflict={state.resumedFromConflict}
           onCompleted={handlePollingComplete}
           onFailed={handlePollingFailed}
         />
+      )}
+
+      {/* Resultado exitoso (COMPLETED) */}
+      {state.phase === 'READY_SUCCESS' && (
+        <div className="space-y-4 rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-5 text-center">
+          <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-400" />
+          <div>
+            <h4 className="text-sm font-semibold text-emerald-200">
+              ¡Importación completada!
+            </h4>
+            <p className="mt-1 text-xs text-emerald-300/80">
+              Se procesaron {state.processedRows} lectura(s) y tu Reading Wrapped está listo.
+            </p>
+          </div>
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={onOpenWrapped}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-lg hover:bg-indigo-500"
+            >
+              <Sparkles className="h-4 w-4" />
+              Abrir mi Reading Wrapped
+            </button>
+            <button
+              type="button"
+              onClick={() => dispatch({ type: 'RESET' })}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-800 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Subir otro CSV
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Resultado con avisos (PARTIAL_SUCCESS) */}
@@ -288,7 +459,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
                 Importación completada con {state.warnings.length} fila(s) omitida(s)
               </h4>
               <p className="mt-1 text-xs text-amber-300/80">
-                El resto de tus libros se procesó con éxito y tu Wrapped ya está listo.
+                Se procesaron {state.processedRows} lectura(s) con éxito y tu Wrapped ya está listo.
               </p>
             </div>
           </div>
@@ -302,14 +473,24 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenWrapped}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-lg hover:bg-indigo-500"
-          >
-            <Sparkles className="h-4 w-4" />
-            Abrir mi Reading Wrapped
-          </button>
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={onOpenWrapped}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-lg hover:bg-indigo-500"
+            >
+              <Sparkles className="h-4 w-4" />
+              Abrir mi Reading Wrapped
+            </button>
+            <button
+              type="button"
+              onClick={() => dispatch({ type: 'RESET' })}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-800 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Subir otro CSV
+            </button>
+          </div>
         </div>
       )}
 

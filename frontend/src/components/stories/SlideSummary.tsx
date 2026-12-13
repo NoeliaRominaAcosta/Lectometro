@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { WrappedPayload } from '../../api/wrappedClient';
 import { BookOpen, Flame, Star, Zap } from 'lucide-react';
 
@@ -8,6 +8,8 @@ interface SlideSummaryProps {
 
 export const SlideSummary: React.FC<SlideSummaryProps> = ({ data }) => {
   const { summary, year } = data;
+  const [longestImgFailed, setLongestImgFailed] = useState(false);
+  const [shortestImgFailed, setShortestImgFailed] = useState(false);
 
   return (
     <div className="flex h-full flex-col justify-between p-6">
@@ -64,10 +66,12 @@ export const SlideSummary: React.FC<SlideSummaryProps> = ({ data }) => {
       <div className="space-y-2.5">
         {summary.longestBook && (
           <div className="flex items-center gap-3 rounded-2xl border border-indigo-500/30 bg-indigo-950/30 p-3">
-            {summary.longestBook.coverUrl ? (
+            {summary.longestBook.coverUrl && !longestImgFailed ? (
               <img
                 src={summary.longestBook.coverUrl}
                 alt={summary.longestBook.title}
+                crossOrigin="anonymous"
+                onError={() => setLongestImgFailed(true)}
                 className="h-14 w-10 rounded-lg object-cover shadow"
               />
             ) : (
@@ -91,10 +95,12 @@ export const SlideSummary: React.FC<SlideSummaryProps> = ({ data }) => {
 
         {summary.shortestBook && (
           <div className="flex items-center gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-3">
-            {summary.shortestBook.coverUrl ? (
+            {summary.shortestBook.coverUrl && !shortestImgFailed ? (
               <img
                 src={summary.shortestBook.coverUrl}
                 alt={summary.shortestBook.title}
+                crossOrigin="anonymous"
+                onError={() => setShortestImgFailed(true)}
                 className="h-14 w-10 rounded-lg object-cover shadow"
               />
             ) : (

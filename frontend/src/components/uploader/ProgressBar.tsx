@@ -2,18 +2,19 @@ import React, { useEffect, useState } from 'react';
 import {
   fetchImportJobStatus,
   ImportJobStatusResponse,
-  RowErrorDetail,
 } from '../../api/wrappedClient';
-import { AlertTriangle, CheckCircle2, Loader2, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info, Loader2, XCircle } from 'lucide-react';
 
 interface ProgressBarProps {
   jobId: string;
-  onCompleted: (warnings: RowErrorDetail[]) => void;
+  resumedFromConflict?: boolean;
+  onCompleted: (job: ImportJobStatusResponse) => void;
   onFailed: (reason: string) => void;
 }
 
 export const ProgressBar: React.FC<ProgressBarProps> = ({
   jobId,
+  resumedFromConflict = false,
   onCompleted,
   onFailed,
 }) => {
@@ -31,7 +32,7 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
         setStatusData(res);
 
         if (res.status === 'COMPLETED' || res.status === 'PARTIAL_SUCCESS') {
-          onCompleted(res.errors || []);
+          onCompleted(res);
           return;
         }
         if (res.status === 'FAILED') {
@@ -62,6 +63,14 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
 
   return (
     <div className="w-full rounded-2xl border border-slate-800 bg-slate-900/80 p-6 shadow-xl">
+      {resumedFromConflict && (
+        <div className="mb-3 flex items-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-950/40 px-3 py-2 text-xs text-indigo-200">
+          <Info className="h-4 w-4 shrink-0 text-indigo-400" />
+          <span>
+            Este archivo ya estaba en proceso. Retomando seguimiento en vivo sin volver a subirlo.
+          </span>
+        </div>
+      )}
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           {statusData?.status === 'COMPLETED' ? (
