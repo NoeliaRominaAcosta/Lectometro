@@ -1,43 +1,62 @@
 import React, { useState } from 'react';
 import { generateShareLink, WrappedPayload } from '../../api/wrappedClient';
-import { Award, Check, Copy, Share2 } from 'lucide-react';
+import { Award, Check, Copy, Share2, Sparkles } from 'lucide-react';
 
 interface SlideArchetypeProps {
   data: WrappedPayload;
+  isSharedView?: boolean;
   onExportImage: (shareUrl: string) => Promise<void>;
 }
 
 export const SlideArchetype: React.FC<SlideArchetypeProps> = ({
   data,
+  isSharedView = false,
   onExportImage,
 }) => {
   const { archetype, summary, preferences, year } = data;
   const [copied, setCopied] = useState(false);
   const [sharing, setSharing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const buildPublicShareUrl = () =>
+    `${window.location.origin}/share/${data.shareToken}`;
+
+  const resolveShareUrl = async (): Promise<string> => {
+    // En vista pública (/share/{token}) somos visitantes externos: reutilizamos el enlace directamente
+    // sin invocar POST /api/v1/wrapped/{year}/share (que devolvería 404 para el visitante).
+    if (isSharedView) {
+      return buildPublicShareUrl();
+    }
+    try {
+      const { shareUrl } = await generateShareLink(year);
+      return shareUrl;
+    } catch {
+      return buildPublicShareUrl();
+    }
+  };
 
   const handleCopyPublicLink = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    setActionError(null);
+    const shareUrl = await resolveShareUrl();
     try {
-      const { shareUrl } = await generateShareLink(year);
       await navigator.clipboard.writeText(shareUrl);
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
     } catch {
-      const fallbackUrl = `${window.location.origin}/share/${data.shareToken}`;
-      await navigator.clipboard.writeText(fallbackUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2500);
+      setActionError('No se pudo copiar al portapapeles en este navegador.');
     }
   };
 
   const handleShareStoryImage = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    setActionError(null);
     setSharing(true);
     try {
-      const { shareUrl } = await generateShareLink(year).catch(() => ({
-        shareUrl: `${window.location.origin}/share/${data.shareToken}`,
-      }));
+      const shareUrl = await resolveShareUrl();
       await onExportImage(shareUrl);
+    } catch {
+      setActionError('No se pudo generar la tarjeta para compartir.');
     } finally {
       setSharing(false);
     }
@@ -90,12 +109,16 @@ export const SlideArchetype: React.FC<SlideArchetypeProps> = ({
       </div>
 
       {/* Acciones de Compartición */}
-      <div className="space-y-2.5">
+      <div className="space-y-2">
+        {actionError && (
+          <p className="text-center text-[11px] text-rose-300">{actionError}</p>
+        )}
+
         <button
           type="button"
           onClick={handleShareStoryImage}
           disabled={sharing}
-          className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 py-3.5 text-sm font-bold text-white shadow-lg transition hover:from-indigo-500 hover:to-purple-500 disabled:opacity-50"
+          className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 py-3 text-sm font-bold text-white shadow-lg transition hover:from-indigo-500 hover:to-purple-500 disabled:opacity-50"
         >
           <Share2 className="h-4 w-4" />
           {sharing ? 'Generando tarjeta PNG...' : 'Compartir Tarjeta para Stories'}
@@ -104,7 +127,7 @@ export const SlideArchetype: React.FC<SlideArchetypeProps> = ({
         <button
           type="button"
           onClick={handleCopyPublicLink}
-          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-700 bg-slate-900/90 py-3 text-xs font-semibold text-slate-200 transition hover:bg-slate-800"
+          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-700 bg-slate-900/90 py-2.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-800"
         >
           {copied ? (
             <>
@@ -120,6 +143,17 @@ export const SlideArchetype: React.FC<SlideArchetypeProps> = ({
             </>
           )}
         </button>
+
+        {isSharedView && (
+          <a
+            href="/"
+            onClick={(e) => e.stopPropagation()}
+            className="flex w-full items-center justify-center gap-1.5 rounded-2xl border border-indigo-500/40 bg-indigo-950/50 py-2.5 text-xs font-bold text-indigo-300 transition hover:bg-indigo-950/80"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Crea tu propio Reading Wrapped
+          </a>
+        )}
       </div>
     </div>
   );

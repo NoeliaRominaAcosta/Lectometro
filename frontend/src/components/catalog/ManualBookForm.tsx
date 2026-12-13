@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ApiProblemError,
   BookDto,
   createCommunityBook,
   requestCoverUploadUrl,
@@ -10,12 +11,30 @@ import { ImagePlus, Loader2, Save, X } from 'lucide-react';
 
 interface ManualBookFormProps {
   initialTitle?: string;
+  defaultYear?: number;
   onClose: () => void;
-  onCreated: (book: BookDto, markedAsRead: boolean) => void;
+  onCreated: (book: BookDto, markedAsRead: boolean, readYear?: number) => void;
+}
+
+function getLocalTodayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getInitialDateRead(defaultYear?: number): string {
+  const currentYear = new Date().getFullYear();
+  if (!defaultYear || defaultYear === currentYear) {
+    return getLocalTodayIsoDate();
+  }
+  return `${defaultYear}-06-15`;
 }
 
 export const ManualBookForm: React.FC<ManualBookFormProps> = ({
   initialTitle = '',
+  defaultYear,
   onClose,
   onCreated,
 }) => {
@@ -23,30 +42,32 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
   const [author, setAuthor] = useState('');
   const [isbn, setIsbn] = useState('');
   const [description, setDescription] = useState('');
-  const [pageCount, setPageCount] = useState('320');
-  const [publishYear, setPublishYear] = useState('2024');
+  const [pageCount, setPageCount] = useState('');
+  const [publishYear, setPublishYear] = useState('');
   const [genresText, setGenresText] = useState('Fiction, Indie');
   const [coverFile, setCoverFile] = useState<File | null>(null);
   const [markAsRead, setMarkAsRead] = useState(true);
-  const [dateRead, setDateRead] = useState('2026-08-15');
+  const [dateRead, setDateRead] = useState(() => getInitialDateRead(defaultYear));
   const [userRating, setUserRating] = useState(5);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setFieldErrors({});
     setSubmitting(true);
 
     try {
       let publicCoverUrl: string | undefined;
 
-      // 1. Si el usuario adjuntó imagen, la comprimimos a WebP (<= 600x900px, < 150KB) y la subimos a S3
+      // 1. Si el usuario adjuntó imagen, la comprimimos respetando el MIME real y límite <= 1 MB
       if (coverFile) {
-        const webpBlob = await compressCoverImageToWebp(coverFile);
-        const presign = await requestCoverUploadUrl('image/webp', webpBlob.size);
-        await uploadBinaryToS3(presign.uploadUrl, webpBlob, 'image/webp');
+        const { blob, contentType } = await compressCoverImageToWebp(coverFile);
+        const presign = await requestCoverUploadUrl(contentType, blob.size);
+        await uploadBinaryToS3(presign.uploadUrl, blob, contentType);
         publicCoverUrl = presign.publicCoverUrl;
       }
 
@@ -55,14 +76,22 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
         .map((g) => g.trim())
         .filter(Boolean);
 
+      const parsedPages = pageCount.trim() ? Number(pageCount) : undefined;
+      const parsedPublishYear = publishYear.trim()
+        ? Number(publishYear)
+        : undefined;
+
       // 2. Registramos el libro en el catálogo comunitario (con ISBN real o SYNTH-* automático)
       const created = await createCommunityBook({
         isbn: isbn.trim() || undefined,
         title: title.trim(),
         author: author.trim(),
         description: description.trim() || undefined,
-        pageCount: Number(pageCount) || 250,
-        publishYear: Number(publishYear) || undefined,
+        pageCount: parsedPages && parsedPages > 0 ? parsedPages : undefined,
+        publishYear:
+          parsedPublishYear && !Number.isNaN(parsedPublishYear)
+            ? parsedPublishYear
+            : undefined,
         genres: genres.length > 0 ? genres : ['Fiction'],
         coverUrl: publicCoverUrl,
         markAsRead: {
@@ -72,11 +101,22 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
         },
       });
 
-      onCreated(created, markAsRead);
+      const parsedReadYear = markAsRead
+        ? Number(dateRead.slice(0, 4)) || new Date().getFullYear()
+        : undefined;
+
+      onCreated(created, markAsRead, parsedReadYear);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Error al guardar el libro'
-      );
+      if (err instanceof ApiProblemError) {
+        setError(err.detail);
+        if (err.fieldErrors) {
+          setFieldErrors(err.fieldErrors);
+        }
+      } else {
+        setError(
+          err instanceof Error ? err.message : 'Error al guardar el libro'
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -103,7 +143,16 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
 
         {error && (
           <div className="rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-300">
-            {error}
+            <p className="font-medium">{error}</p>
+            {Object.keys(fieldErrors).length > 0 && (
+              <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-rose-200/90">
+                {Object.entries(fieldErrors).map(([field, msg]) => (
+                  <li key={field}>
+                    <span className="font-mono">{field}</span>: {msg}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 
@@ -119,6 +168,9 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
             placeholder="Ej: Nuestra parte de noche"
             className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
           />
+          {fieldErrors.title && (
+            <p className="mt-1 text-[11px] text-rose-400">{fieldErrors.title}</p>
+          )}
         </div>
 
         <div>
@@ -133,6 +185,9 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
             placeholder="Ej: Mariana Enriquez"
             className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
           />
+          {fieldErrors.author && (
+            <p className="mt-1 text-[11px] text-rose-400">{fieldErrors.author}</p>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-3">
@@ -157,8 +212,14 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
               min={1}
               value={pageCount}
               onChange={(e) => setPageCount(e.target.value)}
+              placeholder="Ej: 320"
               className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
             />
+            {fieldErrors.pageCount && (
+              <p className="mt-1 text-[11px] text-rose-400">
+                {fieldErrors.pageCount}
+              </p>
+            )}
           </div>
         </div>
 
@@ -171,6 +232,7 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
               type="number"
               value={publishYear}
               onChange={(e) => setPublishYear(e.target.value)}
+              placeholder="Ej: 2024"
               className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
             />
           </div>
@@ -199,14 +261,14 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
           />
         </div>
 
-        {/* Portada con compresión WebP en cliente */}
+        {/* Portada con compresión WebP/JPEG en cliente */}
         <div>
           <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-slate-700 bg-slate-950 py-2.5 text-xs font-semibold text-slate-300 hover:border-indigo-500">
             <ImagePlus className="h-4 w-4 text-indigo-400" />
             <span>
               {coverFile
-                ? `Portada lista (${coverFile.name} -> se comprimirá a .webp)`
-                : 'Subir portada (se optimiza a WebP < 150 KB)'}
+                ? `Portada lista (${coverFile.name} -> optimizada <= 1 MB)`
+                : 'Subir portada (se optimiza automáticamente <= 1 MB)'}
             </span>
             <input
               type="file"

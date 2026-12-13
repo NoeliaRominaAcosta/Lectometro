@@ -23,7 +23,9 @@ type DeckState =
   | { phase: 'ERROR'; message: string };
 
 type DeckAction =
+  | { type: 'START_LOADING' }
   | { type: 'LOADED'; data: WrappedPayload }
+  | { type: 'REFRESH_DATA'; data: WrappedPayload }
   | { type: 'NEXT_SLIDE' }
   | { type: 'PREV_SLIDE' }
   | { type: 'PAUSE' }
@@ -34,8 +36,15 @@ type DeckAction =
 
 function deckReducer(state: DeckState, action: DeckAction): DeckState {
   switch (action.type) {
+    case 'START_LOADING':
+      return { phase: 'LOADING_DATA' };
     case 'LOADED':
       return { phase: 'PLAYING_SLIDE', data: action.data, slideIndex: 0 };
+    case 'REFRESH_DATA':
+      if (!('data' in state)) {
+        return { phase: 'PLAYING_SLIDE', data: action.data, slideIndex: 0 };
+      }
+      return { ...state, data: action.data };
     case 'NEXT_SLIDE':
       if (!('data' in state)) return state;
       if (state.slideIndex + 1 >= TOTAL_SLIDES) {
@@ -95,12 +104,14 @@ function deckReducer(state: DeckState, action: DeckAction): DeckState {
 interface StoryDeckProps {
   year: number;
   shareToken?: string;
+  refreshKey?: number;
   onClose?: () => void;
 }
 
 export const StoryDeck: React.FC<StoryDeckProps> = ({
   year,
   shareToken,
+  refreshKey = 0,
   onClose,
 }) => {
   const [state, dispatch] = useReducer(deckReducer, { phase: 'LOADING_DATA' });
@@ -108,13 +119,31 @@ export const StoryDeck: React.FC<StoryDeckProps> = ({
 
   useEffect(() => {
     let active = true;
+    let asyncRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+
+    dispatch({ type: 'START_LOADING' });
+
     const load = async () => {
       try {
         const payload = shareToken
           ? await fetchSharedWrapped(shareToken)
           : await fetchWrappedByYear(year);
-        if (active) {
-          dispatch({ type: 'LOADED', data: payload });
+        if (!active) return;
+        dispatch({ type: 'LOADED', data: payload });
+
+        // Tras un alta manual con markAsRead, el backend recalcula el snapshot en @Async.
+        // Hacemos un refresco silencioso para capturar el snapshot recién actualizado si había uno previo.
+        if (!shareToken && refreshKey > 0) {
+          asyncRefreshTimer = setTimeout(async () => {
+            try {
+              const refreshed = await fetchWrappedByYear(year);
+              if (active) {
+                dispatch({ type: 'REFRESH_DATA', data: refreshed });
+              }
+            } catch {
+              // Ignoramos errores del refresco silencioso; ya tenemos datos visibles.
+            }
+          }, 1200);
         }
       } catch (err) {
         if (active) {
@@ -131,8 +160,11 @@ export const StoryDeck: React.FC<StoryDeckProps> = ({
     load();
     return () => {
       active = false;
+      if (asyncRefreshTimer) {
+        clearTimeout(asyncRefreshTimer);
+      }
     };
-  }, [year, shareToken]);
+  }, [year, shareToken, refreshKey]);
 
   // Auto-avance temporizado mientras está en PLAYING_SLIDE
   useEffect(() => {
@@ -237,6 +269,7 @@ export const StoryDeck: React.FC<StoryDeckProps> = ({
               {slideIndex === 2 && (
                 <SlideArchetype
                   data={data}
+                  isSharedView={Boolean(shareToken)}
                   onExportImage={handleExportImage}
                 />
               )}

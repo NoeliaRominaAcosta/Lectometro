@@ -8,6 +8,41 @@ interface SlideGenresProps {
 
 const MONTH_LABELS = ['E', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'];
 
+const MONTH_NAMES_ES = [
+  'Enero',
+  'Febrero',
+  'Marzo',
+  'Abril',
+  'Mayo',
+  'Junio',
+  'Julio',
+  'Agosto',
+  'Septiembre',
+  'Octubre',
+  'Noviembre',
+  'Diciembre',
+];
+
+const MONTH_ENUM_TO_ES: Record<string, string> = {
+  JANUARY: 'Enero',
+  FEBRUARY: 'Febrero',
+  MARCH: 'Marzo',
+  APRIL: 'Abril',
+  MAY: 'Mayo',
+  JUNE: 'Junio',
+  JULY: 'Julio',
+  AUGUST: 'Agosto',
+  SEPTEMBER: 'Septiembre',
+  OCTOBER: 'Octubre',
+  NOVEMBER: 'Noviembre',
+  DECEMBER: 'Diciembre',
+};
+
+function localizeMonthName(month: string): string {
+  if (!month) return '—';
+  return MONTH_ENUM_TO_ES[month.trim().toUpperCase()] ?? month;
+}
+
 export const SlideGenres: React.FC<SlideGenresProps> = ({ data }) => {
   const { seasonality, preferences } = data;
   const maxMonthVal = Math.max(...seasonality.booksPerMonth, 1);
@@ -28,30 +63,34 @@ export const SlideGenres: React.FC<SlideGenresProps> = ({ data }) => {
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
             <Calendar className="h-4 w-4 text-purple-400" />
-            <span>Mes pico: {seasonality.topMonth}</span>
+            <span>Mes pico: {localizeMonthName(seasonality.topMonth)}</span>
           </div>
           <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-bold text-emerald-300">
             Racha: {seasonality.longestStreakMonths} meses
           </span>
         </div>
 
-        <div className="flex h-20 items-end justify-between gap-1.5 pt-2">
+        <div className="flex h-24 items-end justify-between gap-1.5 pt-2">
           {seasonality.booksPerMonth.map((count, idx) => {
-            const heightPct = Math.max(12, Math.round((count / maxMonthVal) * 100));
+            const heightPct =
+              count > 0 ? Math.max(14, Math.round((count / maxMonthVal) * 100)) : 8;
+            const monthLabel = MONTH_NAMES_ES[idx] ?? MONTH_LABELS[idx];
             return (
               <div
                 key={idx}
-                className="flex flex-1 flex-col items-center gap-1"
+                className="flex h-full flex-1 flex-col items-center gap-1"
               >
-                <div
-                  className={`w-full rounded-t-md transition-all ${
-                    count > 0
-                      ? 'bg-gradient-to-t from-indigo-600 to-purple-400'
-                      : 'bg-slate-800'
-                  }`}
-                  style={{ height: `${heightPct}%` }}
-                  title={`${count} libros`}
-                />
+                <div className="flex w-full flex-1 items-end">
+                  <div
+                    className={`w-full rounded-t-md transition-all ${
+                      count > 0
+                        ? 'bg-gradient-to-t from-indigo-600 to-purple-400'
+                        : 'bg-slate-800'
+                    }`}
+                    style={{ height: `${heightPct}%` }}
+                    title={`${monthLabel}: ${count} ${count === 1 ? 'libro' : 'libros'}`}
+                  />
+                </div>
                 <span className="text-[10px] font-medium text-slate-400">
                   {MONTH_LABELS[idx]}
                 </span>

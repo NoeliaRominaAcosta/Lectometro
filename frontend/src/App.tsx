@@ -1,16 +1,24 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CsvDropzone } from './components/uploader/CsvDropzone';
 import { StoryDeck } from './components/stories/StoryDeck';
 import { BookSearchModal } from './components/catalog/BookSearchModal';
 import { ManualBookForm } from './components/catalog/ManualBookForm';
-import { getOrCreateAnonymousUserId } from './api/wrappedClient';
+import {
+  ensureGuestSession,
+  getOrCreateAnonymousUserId,
+} from './api/wrappedClient';
 import { BookOpen, Library, PlusCircle, Sparkles } from 'lucide-react';
 
 export const App: React.FC = () => {
-  const [selectedYear, setSelectedYear] = useState<number>(2026);
+  const currentYear = useMemo(() => new Date().getFullYear(), []);
+  const [selectedYear, setSelectedYear] = useState<number>(currentYear);
   const [viewMode, setViewMode] = useState<'HOME' | 'WRAPPED'>('HOME');
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [manualTitleSeed, setManualTitleSeed] = useState<string | null>(null);
+  const [wrappedRefreshKey, setWrappedRefreshKey] = useState(0);
+  const [guestId, setGuestId] = useState<string>(() =>
+    getOrCreateAnonymousUserId()
+  );
 
   // Detectar si el visitante entró mediante un enlace público /share/{shareToken}
   const sharedTokenFromUrl = useMemo(() => {
@@ -21,7 +29,27 @@ export const App: React.FC = () => {
     return undefined;
   }, []);
 
-  const guestId = useMemo(() => getOrCreateAnonymousUserId(), []);
+  // Bootstrap de sesión anónima firmada (JWT HS256) al iniciar fuera de vista compartida
+  useEffect(() => {
+    if (sharedTokenFromUrl) return;
+    let active = true;
+    ensureGuestSession().then((session) => {
+      if (active && session?.userId) {
+        setGuestId(session.userId);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [sharedTokenFromUrl]);
+
+  const yearOptions = useMemo(() => {
+    const baseYears = Array.from({ length: 6 }, (_, i) => currentYear - i);
+    if (!baseYears.includes(selectedYear)) {
+      return [...baseYears, selectedYear].sort((a, b) => b - a);
+    }
+    return baseYears;
+  }, [currentYear, selectedYear]);
 
   if (sharedTokenFromUrl) {
     return (
@@ -56,7 +84,7 @@ export const App: React.FC = () => {
               onChange={(e) => setSelectedYear(Number(e.target.value))}
               className="rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200"
             >
-              {[2026, 2025, 2024].map((y) => (
+              {yearOptions.map((y) => (
                 <option key={y} value={y}>
                   Año {y}
                 </option>
@@ -123,6 +151,7 @@ export const App: React.FC = () => {
         ) : (
           <StoryDeck
             year={selectedYear}
+            refreshKey={wrappedRefreshKey}
             onClose={() => setViewMode('HOME')}
           />
         )}
@@ -142,10 +171,15 @@ export const App: React.FC = () => {
       {manualTitleSeed !== null && (
         <ManualBookForm
           initialTitle={manualTitleSeed}
+          defaultYear={selectedYear}
           onClose={() => setManualTitleSeed(null)}
-          onCreated={(_book, markedAsRead) => {
+          onCreated={(_book, markedAsRead, readYear) => {
             setManualTitleSeed(null);
             if (markedAsRead) {
+              if (readYear) {
+                setSelectedYear(readYear);
+              }
+              setWrappedRefreshKey((prev) => prev + 1);
               setViewMode('WRAPPED');
             }
           }}

@@ -1,6 +1,7 @@
 import React, { useCallback, useReducer } from 'react';
 import { computeFileSha256 } from '../../utils/fileHash';
 import {
+  ApiProblemError,
   requestCsvPresignedUrl,
   RowErrorDetail,
   uploadBinaryToS3,
@@ -157,6 +158,9 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
 
       // Si recibimos 409 Conflict (idempotencia en vuelo), pasamos directo a polling sin re-subir a S3
       if (!conflict) {
+        if (!data.uploadUrl) {
+          throw new Error('El servidor no devolvió una URL de subida válida.');
+        }
         dispatch({ type: 'START_S3_UPLOAD', file, jobId: data.jobId });
         await uploadBinaryToS3(data.uploadUrl, file, 'text/csv');
       }
@@ -167,12 +171,18 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
         fileName: file.name,
       });
     } catch (err) {
+      let message = 'Error inesperado al iniciar la importación';
+      if (err instanceof ApiProblemError) {
+        const fieldSummary = err.fieldErrors
+          ? Object.values(err.fieldErrors).join(' · ')
+          : '';
+        message = fieldSummary ? `${err.detail} (${fieldSummary})` : err.detail;
+      } else if (err instanceof Error) {
+        message = err.message;
+      }
       dispatch({
         type: 'FAIL',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Error inesperado al iniciar la importación',
+        message,
       });
     }
   };

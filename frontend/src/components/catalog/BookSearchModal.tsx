@@ -14,25 +14,45 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<BookDto[]>([]);
   const [loading, setLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   useEffect(() => {
     const trimmed = query.trim();
     if (trimmed.length < 2) {
       setResults([]);
+      setSearchError(null);
       return;
     }
 
+    let active = true;
     setLoading(true);
+    setSearchError(null);
     const timer = setTimeout(async () => {
       try {
         const found = await searchCatalogBooks(trimmed);
-        setResults(found);
+        if (active) {
+          setResults(found);
+        }
+      } catch (err) {
+        if (active) {
+          setResults([]);
+          setSearchError(
+            err instanceof Error
+              ? err.message
+              : 'Error consultando el catálogo'
+          );
+        }
       } finally {
-        setLoading(false);
+        if (active) {
+          setLoading(false);
+        }
       }
     }, 300);
 
-    return () => clearTimeout(timer);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [query]);
 
   return (
@@ -69,7 +89,13 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
             </p>
           )}
 
-          {!loading && results.length === 0 && query.trim().length >= 2 && (
+          {!loading && searchError && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-center text-xs text-rose-300">
+              {searchError}
+            </div>
+          )}
+
+          {!loading && !searchError && results.length === 0 && query.trim().length >= 2 && (
             <div className="rounded-2xl border border-dashed border-slate-800 p-5 text-center">
               <p className="text-xs text-slate-400">
                 No encontramos &ldquo;{query}&rdquo; en el catálogo local.
