@@ -80,9 +80,10 @@ public class IngestionService {
         }
 
         String s3Key = buildS3Key(userId, newJobId);
+        String normalizedFormat = StringUtils.hasText(sourceFormat) ? sourceFormat.trim().toUpperCase() : "AUTO";
         boolean jobCreated = false;
         try {
-            importJobRepository.createJob(newJobId, userId, fileSha256.toLowerCase(), s3Key);
+            importJobRepository.createJob(newJobId, userId, fileSha256.toLowerCase(), s3Key, normalizedFormat);
             jobCreated = true;
             String uploadUrl = createPresignedPutUrl(s3Key, fileSizeBytes);
 

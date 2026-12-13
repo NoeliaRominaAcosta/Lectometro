@@ -23,6 +23,7 @@ import com.lectometro.readingwrapped.ingestion.ParsedBookRow;
 import com.lectometro.readingwrapped.ingestion.StoryGraphCsvParser;
 import com.lectometro.readingwrapped.ingestion.UnsupportedCsvFormatException;
 import com.lectometro.readingwrapped.shared.AuthController;
+import com.lectometro.readingwrapped.shared.OAuth2JwtVerifier;
 import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
 import com.lectometro.readingwrapped.shared.UnauthorizedException;
 import com.lectometro.readingwrapped.shared.UserContextResolver;
@@ -31,10 +32,16 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.StringReader;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -52,9 +59,14 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.web.client.RestClient;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import software.amazon.awssdk.services.s3.presigner.model.PresignedPutObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignRequest;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -64,6 +76,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.client.ExpectedCount.once;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class CoreDomainTests {
 
@@ -496,20 +511,21 @@ class CoreDomainTests {
 
     @Test
     void testGuestSessionEndpointIssuanceAndVerification() {
-        new UserContextResolver("test-hmac-secret-key-2026");
-        AuthController authController = new AuthController(3600L);
+        String strongSecret = "prod-grade-hmac-sha256-secret-key-at-least-32-bytes!";
+        UserContextResolver resolver = new UserContextResolver(strongSecret, true);
+        AuthController authController = new AuthController(resolver, 3600L);
 
-        // 1. Sin headers previos -> genera nuevo UUID aleatorio y emite sesión firmada + JWT
+        // 1. Sin headers previos (incluso en modo estricto) -> genera nuevo UUID aleatorio y emite sesión firmada + JWT
         AuthController.GuestSessionResponse session1 = authController.createGuestSession(null, null);
         assertNotNull(session1.userId());
         assertNotEquals(UserContextResolver.DEFAULT_ANONYMOUS_USER, session1.userId());
         assertEquals(3600L, session1.expiresInSeconds());
 
         // Verificar que tanto el token Bearer como el signedGuestId resuelven al mismo userId
-        assertEquals(session1.userId(), UserContextResolver.resolveUserId(null, "Bearer " + session1.token()));
-        assertEquals(session1.userId(), UserContextResolver.resolveUserId(session1.signedGuestId(), null));
+        assertEquals(session1.userId(), resolver.resolveUserId(null, "Bearer " + session1.token()));
+        assertEquals(session1.userId(), resolver.resolveUserId(session1.signedGuestId(), null));
 
-        // 2. Si el cliente ya tenía un UUID o sesión firmada válida, conserva el mismo userId al renovar
+        // 2. Si el cliente ya tenía una sesión firmada válida, conserva el mismo userId al renovar
         AuthController.GuestSessionResponse renewed = authController.createGuestSession(session1.signedGuestId(), null);
         assertEquals(session1.userId(), renewed.userId());
     }
@@ -705,7 +721,7 @@ class CoreDomainTests {
 
         ImportJobRepository failingRepo = new ImportJobRepository(null, new ObjectMapper()) {
             @Override
-            public void createJob(UUID jobId, UUID uId, String hash, String s3Key) {
+            public void createJob(UUID jobId, UUID uId, String hash, String s3Key, String sourceFormat) {
                 throw new DataAccessResourceFailureException("DB down");
             }
         };
@@ -725,10 +741,11 @@ class CoreDomainTests {
         when(valueOps2.setIfAbsent(eq(expectedLockKey), any(String.class), any())).thenReturn(true);
 
         AtomicReference<ImportJobStatus> finalizedStatus = new AtomicReference<>();
+        AtomicReference<String> capturedSourceFormat = new AtomicReference<>();
         ImportJobRepository trackingRepo = new ImportJobRepository(null, new ObjectMapper()) {
             @Override
-            public void createJob(UUID jobId, UUID uId, String hash, String s3Key) {
-                // Simula inserción exitosa
+            public void createJob(UUID jobId, UUID uId, String hash, String s3Key, String sourceFormat) {
+                capturedSourceFormat.set(sourceFormat);
             }
 
             @Override
@@ -751,12 +768,13 @@ class CoreDomainTests {
 
         IngestionService service2 = new IngestionService(trackingRepo, redis2, failingPresigner);
         assertThrows(IllegalStateException.class,
-                () -> service2.requestPresignedUrl(userId, "export.csv", sha256, 1024, "GOODREADS"));
+                () -> service2.requestPresignedUrl(userId, "export.csv", sha256, 1024, "STORYGRAPH"));
 
         ArgumentCaptor<String> ownerTokenCaptor2 = ArgumentCaptor.forClass(String.class);
         verify(valueOps2).setIfAbsent(eq(expectedLockKey), ownerTokenCaptor2.capture(), any());
         verify(redis2).execute(any(RedisScript.class), eq(List.of(expectedLockKey)), eq(ownerTokenCaptor2.getValue()));
         assertEquals(ImportJobStatus.FAILED, finalizedStatus.get());
+        assertEquals("STORYGRAPH", capturedSourceFormat.get());
     }
 
     @Test
@@ -822,5 +840,175 @@ class CoreDomainTests {
                 eq(ownerTokenCaptor.getValue())
         );
         verify(redisTemplate, never()).delete("catalog:enrichment:retry:lock");
+    }
+
+    @Test
+    void testStrictSignedAuthModeRejectsDefaultSecretsUnsignedHeadersAndAlgNone() {
+        // 1. Fail-fast con secreto por defecto o corto (< 32 bytes)
+        assertThrows(IllegalStateException.class,
+                () -> new UserContextResolver(UserContextResolver.DEFAULT_DEV_JWT_SECRET, true));
+        assertThrows(IllegalStateException.class,
+                () -> new UserContextResolver("too-short-secret", true));
+
+        String prodSecret = "super-strong-production-hmac-secret-key-2026-32bytes+";
+        UserContextResolver strictResolver = new UserContextResolver(prodSecret, true);
+
+        // 2. Sin headers -> 401 (no cae a DEFAULT_ANONYMOUS_USER)
+        assertThrows(UnauthorizedException.class, () -> strictResolver.resolveUserId(null, null));
+
+        // 3. UUID plano sin firma -> 401
+        assertThrows(UnauthorizedException.class,
+                () -> strictResolver.resolveUserId(UUID.randomUUID().toString(), null));
+
+        // 4. JWT con alg=none -> 401
+        String noneHeader = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("{\"alg\":\"none\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+        String payload = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(("{\"sub\":\"" + UUID.randomUUID() + "\"}").getBytes(StandardCharsets.UTF_8));
+        assertThrows(UnauthorizedException.class,
+                () -> strictResolver.resolveUserId(null, "Bearer " + noneHeader + "." + payload + ".sig"));
+
+        // 5. JWT HS256 y Guest UUID firmados -> resuelven correctamente
+        UUID expectedUser = UUID.randomUUID();
+        String jwt = strictResolver.createSignedJwt(expectedUser, 600);
+        String signedGuest = strictResolver.createSignedGuestSession(expectedUser);
+        assertEquals(expectedUser, strictResolver.resolveUserId(null, "Bearer " + jwt));
+        assertEquals(expectedUser, strictResolver.resolveUserId(signedGuest, null));
+    }
+
+    @Test
+    void testOAuth2Rs256JwtVerificationWithJwks() throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair keyPair = kpg.generateKeyPair();
+        RSAPublicKey pubKey = (RSAPublicKey) keyPair.getPublic();
+
+        String nB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(unsignedBytes(pubKey.getModulus().toByteArray()));
+        String eB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(unsignedBytes(pubKey.getPublicExponent().toByteArray()));
+        String jwksJson = """
+                {
+                  "keys": [
+                    { "kty": "RSA", "kid": "key-2026", "alg": "RS256", "use": "sig", "n": "%s", "e": "%s" }
+                  ]
+                }
+                """.formatted(nB64, eB64);
+
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(once(), requestTo("https://idp.test/.well-known/jwks.json"))
+                .andRespond(withSuccess(jwksJson, MediaType.APPLICATION_JSON));
+
+        OAuth2JwtVerifier oauth2Verifier = new OAuth2JwtVerifier(
+                builder.build(),
+                new ObjectMapper(),
+                "https://idp.test",
+                "https://idp.test/.well-known/jwks.json",
+                "lectometro-web",
+                900L
+        );
+
+        String prodSecret = "super-strong-production-hmac-secret-key-2026-32bytes+";
+        UserContextResolver resolver = new UserContextResolver(prodSecret, true, oauth2Verifier);
+
+        UUID expectedUser = UUID.randomUUID();
+        long futureExp = Instant.now().getEpochSecond() + 600;
+        String validToken = signRs256Jwt(
+                keyPair,
+                "key-2026",
+                "{\"sub\":\"" + expectedUser + "\",\"iss\":\"https://idp.test\",\"aud\":\"lectometro-web\",\"exp\":" + futureExp + "}"
+        );
+        assertEquals(expectedUser, resolver.resolveUserId(null, "Bearer " + validToken));
+        server.verify();
+
+        // Wrong issuer -> 401
+        String badIssToken = signRs256Jwt(
+                keyPair,
+                "key-2026",
+                "{\"sub\":\"" + expectedUser + "\",\"iss\":\"https://evil.test\",\"aud\":\"lectometro-web\",\"exp\":" + futureExp + "}"
+        );
+        assertThrows(UnauthorizedException.class, () -> resolver.resolveUserId(null, "Bearer " + badIssToken));
+
+        // Wrong audience -> 401
+        String badAudToken = signRs256Jwt(
+                keyPair,
+                "key-2026",
+                "{\"sub\":\"" + expectedUser + "\",\"iss\":\"https://idp.test\",\"aud\":\"other-app\",\"exp\":" + futureExp + "}"
+        );
+        assertThrows(UnauthorizedException.class, () -> resolver.resolveUserId(null, "Bearer " + badAudToken));
+
+        // Expired token -> 401
+        long pastExp = Instant.now().getEpochSecond() - 120;
+        String expiredToken = signRs256Jwt(
+                keyPair,
+                "key-2026",
+                "{\"sub\":\"" + expectedUser + "\",\"iss\":\"https://idp.test\",\"aud\":\"lectometro-web\",\"exp\":" + pastExp + "}"
+        );
+        assertThrows(UnauthorizedException.class, () -> resolver.resolveUserId(null, "Bearer " + expiredToken));
+    }
+
+    @Test
+    void testDeclaredSourceFormatEnforcedByWorkerStrategy() {
+        ImportWorkerListener listener = new ImportWorkerListener(
+                new ObjectMapper(),
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                List.of(new GoodreadsCsvParser(), new StoryGraphCsvParser())
+        );
+
+        Set<String> goodreadsHeaders = Set.of("Book Id", "Title", "Author", "Exclusive Shelf", "Date Read");
+        Set<String> storyGraphHeaders = Set.of("Title", "Authors", "Read Status", "Last Date Read");
+
+        assertEquals("GOODREADS", listener.selectParserStrategy(goodreadsHeaders, "GOODREADS").formatCode());
+        assertEquals("STORYGRAPH", listener.selectParserStrategy(storyGraphHeaders, "AUTO").formatCode());
+
+        // Si el usuario declaró GOODREADS pero subió un CSV de StoryGraph -> debe fallar explícitamente
+        assertThrows(
+                UnsupportedCsvFormatException.class,
+                () -> listener.selectParserStrategy(storyGraphHeaders, "GOODREADS")
+        );
+    }
+
+    @Test
+    void testCoverUploadUrlFallbacksToRandomIdWhenSanitizedBookIdIsEmpty() throws Exception {
+        S3Presigner presigner = mock(S3Presigner.class);
+        PresignedPutObjectRequest presignedReq = mock(PresignedPutObjectRequest.class);
+        when(presignedReq.url()).thenReturn(URI.create("https://s3.test/covers/mock.webp").toURL());
+        when(presigner.presignPutObject(any(PutObjectPresignRequest.class))).thenReturn(presignedReq);
+
+        CatalogService service = new CatalogService(
+                null, null, null, new ObjectMapper(), presigner, null, null);
+        ReflectionTestUtils.setField(service, "assetsBucket", "reading-wrapped-assets");
+        ReflectionTestUtils.setField(service, "publicCdnBaseUrl", "https://cdn.test");
+
+        CatalogService.CoverUploadUrlResponse resp = service.generateCoverUploadUrl("///...", "image/webp", 2048L);
+        assertFalse(resp.publicCoverUrl().endsWith("covers/.webp"), "No debe generar una clave vacía covers/.webp");
+        assertTrue(resp.publicCoverUrl().matches("^https://cdn\\.test/covers/[a-f0-9]{12}\\.webp$"));
+    }
+
+    private static byte[] unsignedBytes(byte[] signed) {
+        if (signed.length > 1 && signed[0] == 0) {
+            byte[] trimmed = new byte[signed.length - 1];
+            System.arraycopy(signed, 1, trimmed, 0, trimmed.length);
+            return trimmed;
+        }
+        return signed;
+    }
+
+    private static String signRs256Jwt(KeyPair keyPair, String kid, String payloadJson) throws Exception {
+        String headerJson = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"" + kid + "\"}";
+        String headerB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(headerJson.getBytes(StandardCharsets.UTF_8));
+        String payloadB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(payloadJson.getBytes(StandardCharsets.UTF_8));
+        String signingInput = headerB64 + "." + payloadB64;
+
+        Signature signer = Signature.getInstance("SHA256withRSA");
+        signer.initSign(keyPair.getPrivate());
+        signer.update(signingInput.getBytes(StandardCharsets.US_ASCII));
+        String sigB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(signer.sign());
+        return signingInput + "." + sigB64;
     }
 }

@@ -24,9 +24,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class ImportController {
 
     private final IngestionService ingestionService;
+    private final UserContextResolver userContextResolver;
 
-    public ImportController(IngestionService ingestionService) {
+    public ImportController(IngestionService ingestionService, UserContextResolver userContextResolver) {
         this.ingestionService = ingestionService;
+        this.userContextResolver = userContextResolver;
     }
 
     public record PresignedUrlRequest(
@@ -53,7 +55,7 @@ public class ImportController {
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @Valid @RequestBody PresignedUrlRequest request) {
 
-        UUID userId = UserContextResolver.resolveUserId(xUserId, authorization);
+        UUID userId = userContextResolver.resolveUserId(xUserId, authorization);
         IngestionService.PresignedUrlResult result = ingestionService.requestPresignedUrl(
                 userId,
                 request.fileName(),
@@ -72,7 +74,7 @@ public class ImportController {
             @RequestHeader(value = "X-User-Id", required = false) String xUserId,
             @RequestHeader(value = "Authorization", required = false) String authorization) {
 
-        UUID userId = UserContextResolver.resolveUserId(xUserId, authorization);
+        UUID userId = userContextResolver.resolveUserId(xUserId, authorization);
         return ingestionService.getJobStatus(jobId, userId);
     }
 }

@@ -19,6 +19,11 @@ public class GoodreadsCsvParser implements CsvFormatParser {
     );
 
     @Override
+    public String formatCode() {
+        return "GOODREADS";
+    }
+
+    @Override
     public boolean supportsHeaders(Set<String> headers) {
         return headers.contains("Exclusive Shelf") || headers.contains("Book Id");
     }

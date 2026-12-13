@@ -193,7 +193,7 @@ public class ImportWorkerListener {
                          .parse(reader)) {
 
                 Set<String> headers = csvParser.getHeaderMap().keySet();
-                CsvFormatParser strategy = selectParserStrategy(headers);
+                CsvFormatParser strategy = selectParserStrategy(headers, job.sourceFormat());
 
                 int rowNum = 0;
                 for (CSVRecord csvRecord : csvParser) {
@@ -332,6 +332,25 @@ public class ImportWorkerListener {
     }
 
     public CsvFormatParser selectParserStrategy(Set<String> headers) {
+        return selectParserStrategy(headers, "AUTO");
+    }
+
+    public CsvFormatParser selectParserStrategy(Set<String> headers, String declaredSourceFormat) {
+        if (declaredSourceFormat != null
+                && !declaredSourceFormat.isBlank()
+                && !"AUTO".equalsIgnoreCase(declaredSourceFormat)) {
+            CsvFormatParser declared = csvParsers.stream()
+                    .filter(p -> declaredSourceFormat.equalsIgnoreCase(p.formatCode()))
+                    .findFirst()
+                    .orElseThrow(() -> new UnsupportedCsvFormatException(
+                            "Formato CSV declarado no soportado: " + declaredSourceFormat));
+            if (!declared.supportsHeaders(headers)) {
+                throw new UnsupportedCsvFormatException(
+                        "Las cabeceras del CSV no coinciden con el formato declarado '" + declaredSourceFormat
+                                + "'. Cabeceras detectadas: " + headers);
+            }
+            return declared;
+        }
         return csvParsers.stream()
                 .filter(p -> p.supportsHeaders(headers))
                 .findFirst()

@@ -1,9 +1,14 @@
 package com.lectometro.readingwrapped;
 
+import com.lectometro.readingwrapped.analytics.AnalyticsService;
+import com.lectometro.readingwrapped.analytics.WrappedController;
 import com.lectometro.readingwrapped.catalog.BookEnrichmentStatus;
+import com.lectometro.readingwrapped.catalog.CatalogController;
+import com.lectometro.readingwrapped.catalog.CatalogService;
 import com.lectometro.readingwrapped.catalog.OpenLibraryClient;
 import com.lectometro.readingwrapped.ingestion.ImportController;
 import com.lectometro.readingwrapped.ingestion.IngestionService;
+import com.lectometro.readingwrapped.shared.AuthController;
 import com.lectometro.readingwrapped.shared.GlobalExceptionHandler;
 import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
 import com.lectometro.readingwrapped.shared.UserContextResolver;
@@ -154,13 +159,13 @@ class ResilienceAndWebContractTests {
 
     @Test
     void testGlobalExceptionHandlerReturnsRfc7807For401And400And404() throws Exception {
-        new UserContextResolver("test-secret-for-mvc-2026");
+        UserContextResolver userContextResolver = new UserContextResolver("test-secret-for-mvc-2026");
         IngestionService ingestionService = mock(IngestionService.class);
         when(ingestionService.getJobStatus(any(UUID.class), any(UUID.class)))
                 .thenThrow(new ResourceNotFoundException("Import job no encontrado"));
 
         MockMvc mockMvc = MockMvcBuilders
-                .standaloneSetup(new ImportController(ingestionService))
+                .standaloneSetup(new ImportController(ingestionService, userContextResolver))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
 
@@ -196,5 +201,86 @@ class ResilienceAndWebContractTests {
                         .header("X-User-Id", UUID.randomUUID().toString()))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.status", is(404)));
+    }
+
+    @Test
+    void testP1SecurityAndValidationContractsAcrossControllers() throws Exception {
+        String prodSecret = "super-strong-production-hmac-secret-key-2026-32bytes+";
+        UserContextResolver strictResolver = new UserContextResolver(prodSecret, true);
+
+        CatalogService catalogService = mock(CatalogService.class);
+        when(catalogService.generateCoverUploadUrl(any(), any(), org.mockito.ArgumentMatchers.anyLong()))
+                .thenReturn(new CatalogService.CoverUploadUrlResponse(
+                        "https://s3.test/covers/abc.webp", "https://cdn.test/covers/abc.webp", 300));
+        AnalyticsService analyticsService = mock(AnalyticsService.class);
+
+        MockMvc mockMvc = MockMvcBuilders
+                .standaloneSetup(
+                        new CatalogController(catalogService, strictResolver),
+                        new WrappedController(analyticsService, strictResolver),
+                        new AuthController(strictResolver, 3600L)
+                )
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
+
+        // 1. /auth/guest-session funciona sin headers incluso en modo estricto
+        mockMvc.perform(post("/api/v1/auth/guest-session"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.userId").exists())
+                .andExpect(jsonPath("$.token").exists())
+                .andExpect(jsonPath("$.signedGuestId").exists());
+
+        // 2. /catalog/books/cover-upload-url sin sesión en modo estricto -> 401 Unauthorized
+        mockMvc.perform(post("/api/v1/catalog/books/cover-upload-url")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "contentType": "image/webp",
+                                  "fileSizeBytes": 2048
+                                }
+                                """))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.status", is(401)));
+
+        // 3. /catalog/books/cover-upload-url con JWT firmado válido -> 201 Created
+        String validJwt = strictResolver.createSignedJwt(UUID.randomUUID(), 600);
+        mockMvc.perform(post("/api/v1/catalog/books/cover-upload-url")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "contentType": "image/webp",
+                                  "fileSizeBytes": 2048
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.publicCoverUrl", is("https://cdn.test/covers/abc.webp")));
+
+        // 4. /catalog/books rechaza coverUrl maliciosa (javascript:) y publishYear fuera de rango -> 400
+        mockMvc.perform(post("/api/v1/catalog/books")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "Libro Test",
+                                  "author": "Autor Test",
+                                  "publishYear": 9999,
+                                  "coverUrl": "javascript:alert(1)"
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fieldErrors.coverUrl").exists())
+                .andExpect(jsonPath("$.fieldErrors.publishYear").exists());
+
+        // 5. /wrapped/{year} y /{year}/share rechazan años fuera de rango [1900..2100] -> 400
+        mockMvc.perform(get("/api/v1/wrapped/99999")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status", is(400)));
+
+        mockMvc.perform(post("/api/v1/wrapped/1800/share")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status", is(400)));
     }
 }

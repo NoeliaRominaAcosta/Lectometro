@@ -3,6 +3,7 @@ package com.lectometro.readingwrapped.shared;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
@@ -22,10 +23,14 @@ import org.springframework.web.bind.annotation.RestController;
 @ConditionalOnProperty(name = "app.api.enabled", havingValue = "true", matchIfMissing = true)
 public class AuthController {
 
+    private final UserContextResolver userContextResolver;
     private final long guestTtlSeconds;
 
+    @Autowired
     public AuthController(
+            UserContextResolver userContextResolver,
             @Value("${app.security.guest-jwt-ttl-seconds:2592000}") long guestTtlSeconds) {
+        this.userContextResolver = userContextResolver;
         this.guestTtlSeconds = guestTtlSeconds > 0 ? guestTtlSeconds : Duration.ofDays(30).toSeconds();
     }
 
@@ -45,7 +50,7 @@ public class AuthController {
 
         UUID userId;
         if (StringUtils.hasText(xUserId) || StringUtils.hasText(authorization)) {
-            userId = UserContextResolver.resolveUserId(xUserId, authorization);
+            userId = userContextResolver.resolveUserId(xUserId, authorization);
             if (UserContextResolver.DEFAULT_ANONYMOUS_USER.equals(userId)) {
                 userId = UUID.randomUUID();
             }
@@ -53,8 +58,8 @@ public class AuthController {
             userId = UUID.randomUUID();
         }
 
-        String signedGuestId = UserContextResolver.createSignedGuestSession(userId);
-        String jwtToken = UserContextResolver.createSignedJwt(userId, guestTtlSeconds);
+        String signedGuestId = userContextResolver.createSignedGuestSession(userId);
+        String jwtToken = userContextResolver.createSignedJwt(userId, guestTtlSeconds);
         Instant expiresAt = Instant.now().plusSeconds(guestTtlSeconds);
 
         return new GuestSessionResponse(

@@ -53,12 +53,21 @@ public class ImportJobRepository {
 
             Timestamp createdTs = rs.getTimestamp("created_at");
             Timestamp completedTs = rs.getTimestamp("completed_at");
+            String sourceFormat = "AUTO";
+            try {
+                String sf = rs.getString("source_format");
+                if (StringUtils.hasText(sf)) {
+                    sourceFormat = sf;
+                }
+            } catch (SQLException ignored) {
+            }
 
             return new ImportJobDto(
                     rs.getObject("id", UUID.class),
                     rs.getObject("user_id", UUID.class),
                     rs.getString("file_sha256"),
                     rs.getString("s3_key"),
+                    sourceFormat,
                     status,
                     total,
                     processed,
@@ -72,12 +81,17 @@ public class ImportJobRepository {
     };
 
     public void createJob(UUID jobId, UUID userId, String fileSha256, String s3Key) {
+        createJob(jobId, userId, fileSha256, s3Key, "AUTO");
+    }
+
+    public void createJob(UUID jobId, UUID userId, String fileSha256, String s3Key, String sourceFormat) {
+        String normalizedFormat = StringUtils.hasText(sourceFormat) ? sourceFormat.trim().toUpperCase() : "AUTO";
         jdbcTemplate.update(
                 """
-                INSERT INTO import_jobs (id, user_id, file_sha256, s3_key, status, total_rows, processed_rows, failed_rows, created_at)
-                VALUES (?, ?, ?, ?, 'PENDING', 0, 0, 0, CURRENT_TIMESTAMP)
+                INSERT INTO import_jobs (id, user_id, file_sha256, s3_key, source_format, status, total_rows, processed_rows, failed_rows, created_at)
+                VALUES (?, ?, ?, ?, ?, 'PENDING', 0, 0, 0, CURRENT_TIMESTAMP)
                 """,
-                jobId, userId, fileSha256, s3Key
+                jobId, userId, fileSha256, s3Key, normalizedFormat
         );
     }
 

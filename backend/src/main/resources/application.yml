@@ -68,9 +68,17 @@ app:
       batch-size: ${ENRICHMENT_RETRY_BATCH_SIZE:25}
   share:
     public-base-url: ${PUBLIC_SHARE_BASE_URL:http://localhost:5173}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:*}
   security:
     jwt-secret: ${JWT_SECRET:reading-wrapped-default-hmac-sha256-secret-key-2026}
     guest-jwt-ttl-seconds: ${GUEST_JWT_TTL_SECONDS:2592000}
+    require-signed-auth: ${REQUIRE_SIGNED_AUTH:false}
+    oauth2:
+      issuer-uri: ${OAUTH2_ISSUER_URI:}
+      jwk-set-uri: ${OAUTH2_JWK_SET_URI:}
+      audience: ${OAUTH2_AUDIENCE:}
+      jwks-cache-ttl-seconds: ${OAUTH2_JWKS_CACHE_TTL_SECONDS:900}
   api:
     enabled: ${API_ENABLED:true}
   worker:
@@ -116,13 +124,15 @@ resilience4j:
         timeoutDuration: 3s
 
 management:
+  server:
+    port: ${MANAGEMENT_SERVER_PORT:${SERVER_PORT:8080}}
   endpoints:
     web:
       exposure:
-        include: health,info,metrics,circuitbreakers,circuitbreakerevents
+        include: ${ACTUATOR_EXPOSURE_INCLUDE:health,info,metrics,circuitbreakers,circuitbreakerevents}
   endpoint:
     health:
-      show-details: always
+      show-details: ${ACTUATOR_HEALTH_SHOW_DETAILS:always}
       probes:
         enabled: true
   health:
@@ -177,4 +187,23 @@ app:
     enabled: false
   worker:
     enabled: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: prod
+app:
+  security:
+    require-signed-auth: ${REQUIRE_SIGNED_AUTH:true}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: ${ACTUATOR_EXPOSURE_INCLUDE:health,info}
+  endpoint:
+    health:
+      show-details: ${ACTUATOR_HEALTH_SHOW_DETAILS:never}
 

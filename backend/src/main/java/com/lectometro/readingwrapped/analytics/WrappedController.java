@@ -15,10 +15,15 @@ import org.springframework.web.bind.annotation.RestController;
 @ConditionalOnProperty(name = "app.api.enabled", havingValue = "true", matchIfMissing = true)
 public class WrappedController {
 
-    private final AnalyticsService analyticsService;
+    private static final int MIN_WRAPPED_YEAR = 1900;
+    private static final int MAX_WRAPPED_YEAR = 2100;
 
-    public WrappedController(AnalyticsService analyticsService) {
+    private final AnalyticsService analyticsService;
+    private final UserContextResolver userContextResolver;
+
+    public WrappedController(AnalyticsService analyticsService, UserContextResolver userContextResolver) {
         this.analyticsService = analyticsService;
+        this.userContextResolver = userContextResolver;
     }
 
     @GetMapping("/{year}")
@@ -27,7 +32,8 @@ public class WrappedController {
             @RequestHeader(value = "X-User-Id", required = false) String xUserId,
             @RequestHeader(value = "Authorization", required = false) String authorization) {
 
-        UUID userId = UserContextResolver.resolveUserId(xUserId, authorization);
+        validateYear(year);
+        UUID userId = userContextResolver.resolveUserId(xUserId, authorization);
         return analyticsService.getWrappedForUserAndYear(userId, year);
     }
 
@@ -37,12 +43,20 @@ public class WrappedController {
             @RequestHeader(value = "X-User-Id", required = false) String xUserId,
             @RequestHeader(value = "Authorization", required = false) String authorization) {
 
-        UUID userId = UserContextResolver.resolveUserId(xUserId, authorization);
+        validateYear(year);
+        UUID userId = userContextResolver.resolveUserId(xUserId, authorization);
         return analyticsService.createOrGetShareLink(userId, year);
     }
 
     @GetMapping("/shared/{shareToken}")
     public WrappedPayload getSharedWrapped(@PathVariable String shareToken) {
         return analyticsService.getWrappedByShareToken(shareToken);
+    }
+
+    private static void validateYear(int year) {
+        if (year < MIN_WRAPPED_YEAR || year > MAX_WRAPPED_YEAR) {
+            throw new IllegalArgumentException(
+                    "El año debe estar comprendido entre " + MIN_WRAPPED_YEAR + " y " + MAX_WRAPPED_YEAR);
+        }
     }
 }

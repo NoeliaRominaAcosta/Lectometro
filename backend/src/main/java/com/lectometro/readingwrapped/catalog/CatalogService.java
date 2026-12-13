@@ -273,8 +273,11 @@ public class CatalogService {
             throw new IllegalArgumentException("El tamaño de la portada no puede superar 1 MB");
         }
 
-        String resolvedBookId = StringUtils.hasText(bookId)
+        String sanitizedBookId = StringUtils.hasText(bookId)
                 ? bookId.trim().replaceAll("[^a-zA-Z0-9_-]", "")
+                : "";
+        String resolvedBookId = StringUtils.hasText(sanitizedBookId)
+                ? sanitizedBookId
                 : UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         String extension = switch (contentType) {
             case "image/jpeg" -> ".jpg";
@@ -305,6 +308,8 @@ public class CatalogService {
     public BookDto createCommunityBook(UUID userId, CatalogController.CreateCommunityBookRequest req) {
         String isbn13 = IsbnResolver.resolveIsbn13OrSynthetic(req.isbn(), null, req.title(), req.author());
 
+        String normalizedCoverUrl = StringUtils.hasText(req.coverUrl()) ? req.coverUrl().trim() : null;
+
         BookDto saved = bookRepository.upsertBook(
                 isbn13,
                 req.title().trim(),
@@ -312,7 +317,7 @@ public class CatalogService {
                 req.description(),
                 req.pageCount(),
                 req.genres() != null && !req.genres().isEmpty() ? req.genres() : List.of("Fiction"),
-                req.coverUrl(),
+                normalizedCoverUrl,
                 req.publishYear(),
                 false,
                 "COMMUNITY",

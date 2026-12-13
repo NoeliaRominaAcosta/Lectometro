@@ -9,7 +9,7 @@ La especificación técnica completa se encuentra en [BACKEND_SPEC.md](./BACKEND
 ## 1. Arquitectura y Stack Implementado
 
 * **Runtime y Framework:** Java 21 (Virtual Threads habilitados con `spring.threads.virtual.enabled=true`), Spring Boot 3.3.5.
-* **Base de Datos y Migraciones:** PostgreSQL + Flyway (`V1__initial_schema.sql`, `V2__books_trgm_search_index.sql` con índices GIN `pg_trgm` y `V3__books_enrichment_retry_tracking.sql` para control de reintentos sin starvation).
+* **Base de Datos y Migraciones:** PostgreSQL + Flyway (`V1__initial_schema.sql`, `V2__books_trgm_search_index.sql` con índices GIN `pg_trgm`, `V3__books_enrichment_retry_tracking.sql` y `V4__import_jobs_source_format.sql`).
 * **Caché y Locks Distribuidos:** Redis (`book:isbn:{isbn13}`, `import:lock:{userId}:{fileSha256}`, `import:worker:exec:{userId}:{fileSha256}`, `wrapped:{userId}:{year}`, `wrapped:share:{shareToken}`, `catalog:enrichment:retry:lock`).
 * **Ingesta Asíncrona (AWS):** Spring Cloud AWS (`S3Presigner`, `S3Client` en streaming, `@SqsListener`) aplicando *Claim Check Pattern* + *Competing Consumers* + DLQ.
 * **Resiliencia:** Resilience4j (`CircuitBreaker` → `Retry` con exponential backoff + jitter → `RateLimiter`) protegiendo la integración con OpenLibrary.
@@ -23,7 +23,7 @@ La especificación técnica completa se encuentra en [BACKEND_SPEC.md](./BACKEND
 | `ingestion` | Presigned URLs, estado de jobs, listener SQS y parseo CSV en streaming | `ImportController`, `IngestionService`, `ImportWorkerListener`, `ImportJobRepository`, `ImportJobStatus`, `GoodreadsCsvParser`, `StoryGraphCsvParser` |
 | `catalog` | Catálogo global/comunitario, resolución ISBN, OpenLibrary y re-enriquecimiento | `CatalogController`, `CatalogService`, `Book`, `BookJdbcRepository`, `IsbnResolver`, `OpenLibraryClient`, `BookEnrichmentStatus`, `BookEnrichmentRetryWorker` |
 | `analytics` | Cálculo del Wrapped anual, rachas, arquetipos y snapshots CQRS | `WrappedController`, `AnalyticsService`, `WrappedPayload` |
-| `shared` | Configuración AWS/HTTP/CORS, sesión anónima/JWT y manejo de errores | `AuthController`, `UserContextResolver`, `AwsConfig`, `AppConfig`, `GlobalExceptionHandler` |
+| `shared` | Configuración AWS/HTTP/CORS, sesión anónima/JWT/OAuth2 y manejo de errores | `AuthController`, `UserContextResolver`, `OAuth2JwtVerifier`, `AwsConfig`, `AppConfig`, `GlobalExceptionHandler` |
 
 ---
 
@@ -93,7 +93,29 @@ Tanto las importaciones CSV como las altas manuales en el Catálogo Comunitario 
 
 ---
 
-## 5. Perfiles, Variables de Entorno y Secretos
+## 5. Uso de Redis (Caché Distribuida y Locks)
+
+Redis cumple dos funciones principales en el backend: **caché distribuida de lectura rápida** (con degradación elegante hacia PostgreSQL si Redis no responde) y **locks distribuidos (`SETNX`)** liberados de forma atómica vía script Lua (`RedisLockSupport.releaseIfOwner`).
+
+### Caché Distribuida
+
+| Clave | TTL | Propósito | Componente |
+| :--- | :--- | :--- | :--- |
+| `book:isbn:{isbn13}` | **30 días** | **Cache-Aside del catálogo:** almacena el JSON del libro resuelto (portada, descripción, géneros, páginas) para responder en ~1 ms y evitar llamadas repetidas a PostgreSQL y OpenLibrary (rate-limited a 5 req/s). | `CatalogService` |
+| `wrapped:{userId}:{year}` | **24 horas** | **Lectura rápida CQRS del Wrapped anual:** entrega el snapshot pre-calculado en `< 2 ms` sin ejecutar `JOIN`/`GROUP BY`. Se invalida al registrar lecturas manuales o al enriquecer libros pendientes. | `AnalyticsService` |
+| `wrapped:share:{shareToken}` | **24 horas** | **Enlace público compartido:** sirve `GET /api/v1/wrapped/shared/{shareToken}` directamente desde memoria ante picos de tráfico. | `AnalyticsService` |
+
+### Locks Distribuidos (`setIfAbsent` + Lua compare-and-delete)
+
+| Clave | TTL | Propósito | Componente |
+| :--- | :--- | :--- | :--- |
+| `import:lock:{userId}:{fileSha256}` | **10 min** | **Idempotencia en subida:** evita que un usuario dispare múltiples importaciones simultáneas del mismo CSV (devuelve `409 Conflict` con el `jobId` en curso). | `IngestionService` |
+| `import:worker:exec:{userId}:{fileSha256}` | **10 min** | **Protección contra entregas duplicadas de SQS:** evita que dos réplicas del worker procesen el mismo archivo a la vez (*at-least-once delivery*). | `ImportWorkerListener` |
+| `catalog:enrichment:retry:lock` | **55 seg** | **Exclusión mutua del job `@Scheduled`:** garantiza que solo una instancia del worker ejecute cada ciclo de reintento de libros `PENDING_RETRY` contra OpenLibrary. | `BookEnrichmentRetryWorker` |
+
+---
+
+## 6. Perfiles, Variables de Entorno y Secretos
 
 ### Perfiles de Ejecución (`SPRING_PROFILES_ACTIVE`)
 
@@ -102,6 +124,7 @@ Tanto las importaciones CSV como las altas manuales en el Catálogo Comunitario 
 | **Desarrollo local (LocalStack)** | `local` (`API_ENABLED=true`, `WORKER_ENABLED=true`) | Corre API + Worker en un solo proceso apuntando a LocalStack (`http://localhost:4566`) con credenciales `test`/`test`. |
 | **Contenedor API (AWS)** | `api` (`API_ENABLED=true`, `WORKER_ENABLED=false`) | Expone los endpoints REST `/api/v1/**` detrás del ALB. No levanta los workers de ingesta ni re-enriquecimiento. |
 | **Contenedor Worker (AWS)** | `worker` (`API_ENABLED=false`, `WORKER_ENABLED=true`) | No expone endpoints de negocio; escucha `reading-imports-queue` y ejecuta `BookEnrichmentRetryWorker` (mantiene Actuator en puerto 8080 para probes). |
+| **Producción (combinable con `api`/`worker`)** | `prod` (`SPRING_PROFILES_ACTIVE=prod,api`) | Activa `REQUIRE_SIGNED_AUTH=true` (rechaza headers sin firma y secretos default/cortos), elimina wildcard CORS (`*`), oculta `health` details (`never`) y restringe Actuator a `health,info`. |
 
 ### Variables de Entorno Principales
 
@@ -125,13 +148,18 @@ Tanto las importaciones CSV como las altas manuales en el Catálogo Comunitario 
 | `OPENLIBRARY_BASE_URL` | `https://openlibrary.org` | URL base de la API de OpenLibrary (o WireMock en QA). |
 | `ENRICHMENT_RETRY_DELAY_MS` / `ENRICHMENT_RETRY_BATCH_SIZE` | `60000` / `25` | Frecuencia y tamaño de lote de `BookEnrichmentRetryWorker`. |
 | `PUBLIC_SHARE_BASE_URL` | `http://localhost:5173` | URL base del frontend para enlaces compartidos (`/share/{token}`). |
-| `JWT_SECRET` | `reading-wrapped-default-hmac-sha256-secret-key-2026` | Clave HMAC-SHA256 propia para firmar/verificar sesiones y JWTs en `UserContextResolver`. **Obligatorio rotar e inyectar desde Secrets Manager / SSM en producción.** |
+| `JWT_SECRET` | `reading-wrapped-default-hmac-sha256-secret-key-2026` | Clave HMAC-SHA256 propia para firmar/verificar sesiones y JWTs en `UserContextResolver`. **Con `REQUIRE_SIGNED_AUTH=true` / perfil `prod`, falla el arranque si no se reemplaza por un secreto propio de >= 32 bytes.** |
 | `GUEST_JWT_TTL_SECONDS` | `2592000` (30 días) | TTL de los JWT emitidos por `/api/v1/auth/guest-session`. |
+| `REQUIRE_SIGNED_AUTH` | `false` (`true` en `prod`) | Rechaza `X-User-Id` sin firma y peticiones sin token (excepto `/auth/guest-session` y `/wrapped/shared/{token}`). |
+| `OAUTH2_ISSUER_URI` / `OAUTH2_JWK_SET_URI` / `OAUTH2_AUDIENCE` | *(vacío — deshabilitado)* | Habilita verificación de JWT OAuth2/OIDC (`RS256`/`RS384`/`RS512`) vía JWKS (AWS Cognito, Google, Auth0 o Keycloak). |
+| `CORS_ALLOWED_ORIGINS` | `*` *(vacío en `prod`)* | Lista separada por comas de orígenes permitidos en `/api/**`. |
+| `MANAGEMENT_SERVER_PORT` | `${SERVER_PORT:8080}` | Puerto separado opcional para aislar Actuator del tráfico público del ALB. |
+| `ACTUATOR_EXPOSURE_INCLUDE` / `ACTUATOR_HEALTH_SHOW_DETAILS` | `health,info,metrics,circuitbreakers,circuitbreakerevents` / `always` (`health,info` / `never` en `prod`) | Control de endpoints y nivel de detalle expuestos por Spring Boot Actuator. |
 | `API_ENABLED` / `WORKER_ENABLED` | `true` / `true` | Feature toggles de rol del contenedor. |
 
 ---
 
-## 6. Ejecución, Tests y Docker
+## 7. Ejecución, Tests y Docker
 
 ### Ejecutar en local (con PostgreSQL, Redis y LocalStack corriendo)
 ```bash
@@ -159,9 +187,8 @@ docker run -p 8081:8080 -e SPRING_PROFILES_ACTIVE=worker reading-wrapped-backend
 
 ---
 
-## 7. Pendientes Conocidos (Roadmap Técnico)
+## 8. Pendientes Conocidos (Roadmap Técnico)
 
 * **Infraestructura AWS (Sección 8.2):** aprovisionamiento Terraform (VPC, ALB, ECS/EKS `api` y `worker`, RDS PostgreSQL 16, ElastiCache Redis 7, S3 + CloudFront, SQS + DLQ, IAM Roles y Secrets Manager).
-* **Seguridad para producción:** modo estricto que rechace `X-User-Id` sin firma y secreto por defecto, protección de `POST /api/v1/catalog/books/cover-upload-url`, CORS parametrizable, restricción de detalles de Actuator y soporte opcional OAuth2 (Cognito/Google).
-* **Operación SQS / Jobs:** limpieza de jobs `PENDING` abandonados y ajuste del `visibilityTimeout` para CSVs grandes.
+* **Operación SQS / Jobs / Docker:** limpieza de jobs `PENDING` abandonados, ajuste de `visibilityTimeout` para CSVs grandes, usuario non-root en `Dockerfile` y `.dockerignore`.
 * **Tests de integración:** incorporar pruebas con Testcontainers (PostgreSQL + Redis reales) para validar Flyway + Hibernate `ddl-auto: validate`, upserts SQL y flujo completo de `ImportWorkerListener`.

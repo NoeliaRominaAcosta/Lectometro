@@ -24,6 +24,11 @@ public class StoryGraphCsvParser implements CsvFormatParser {
     );
 
     @Override
+    public String formatCode() {
+        return "STORYGRAPH";
+    }
+
+    @Override
     public boolean supportsHeaders(Set<String> headers) {
         return headers.contains("Read Status") || headers.contains("ISBN/UID");
     }

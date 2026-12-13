@@ -5,6 +5,8 @@ import org.apache.commons.csv.CSVRecord;
 
 public interface CsvFormatParser {
 
+    String formatCode();
+
     boolean supportsHeaders(Set<String> headers);
 
     ParsedBookRow parseRecord(int rowNumber, CSVRecord record) throws CsvRowParseException;
