@@ -25,7 +25,7 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
-type DeckState =
+export type DeckState =
   | { phase: 'LOADING_DATA' }
   | { phase: 'PLAYING_SLIDE'; data: WrappedPayload; slideIndex: number }
   | { phase: 'PAUSED_BY_HOLD'; data: WrappedPayload; slideIndex: number }
@@ -33,7 +33,7 @@ type DeckState =
   | { phase: 'FINISHED_DECK'; data: WrappedPayload; slideIndex: number }
   | { phase: 'ERROR'; message: string };
 
-type DeckAction =
+export type DeckAction =
   | { type: 'START_LOADING' }
   | { type: 'LOADED'; data: WrappedPayload }
   | { type: 'REFRESH_DATA'; data: WrappedPayload }
@@ -45,7 +45,7 @@ type DeckAction =
   | { type: 'FINISH_EXPORT' }
   | { type: 'FAIL'; message: string };
 
-function deckReducer(state: DeckState, action: DeckAction): DeckState {
+export function deckReducer(state: DeckState, action: DeckAction): DeckState {
   switch (action.type) {
     case 'START_LOADING':
       return { phase: 'LOADING_DATA' };

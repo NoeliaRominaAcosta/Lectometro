@@ -1,15 +1,28 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ApiProblemError,
   fetchImportJobStatus,
   ImportJobStatusResponse,
 } from '../../api/wrappedClient';
-import { AlertTriangle, CheckCircle2, Info, Loader2, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info, Loader2, WifiOff, XCircle } from 'lucide-react';
+
+const POLL_INTERVAL_MS = 2000;
+const MAX_TRANSIENT_RETRIES = 3;
 
 interface ProgressBarProps {
   jobId: string;
   resumedFromConflict?: boolean;
   onCompleted: (job: ImportJobStatusResponse) => void;
   onFailed: (reason: string) => void;
+}
+
+function isRetryablePollingError(err: unknown): boolean {
+  if (err instanceof ApiProblemError) {
+    // 404/400/403 son definitivos; 5xx/429/408 pueden ser transitorios
+    return err.status >= 500 || err.status === 429 || err.status === 408;
+  }
+  // Errores de red (TypeError: Failed to fetch, etc.) son transitorios
+  return true;
 }
 
 export const ProgressBar: React.FC<ProgressBarProps> = ({
@@ -21,14 +34,25 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
   const [statusData, setStatusData] = useState<ImportJobStatusResponse | null>(
     null
   );
+  const [transientRetries, setTransientRetries] = useState(0);
 
   useEffect(() => {
     let active = true;
+    let consecutiveErrors = 0;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      timerId = setTimeout(poll, POLL_INTERVAL_MS);
+    };
 
     const poll = async () => {
       try {
         const res = await fetchImportJobStatus(jobId);
         if (!active) return;
+
+        consecutiveErrors = 0;
+        setTransientRetries(0);
         setStatusData(res);
 
         if (res.status === 'COMPLETED' || res.status === 'PARTIAL_SUCCESS') {
@@ -42,17 +66,31 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
           );
           return;
         }
+
+        scheduleNext();
       } catch (err) {
         if (!active) return;
-        onFailed(err instanceof Error ? err.message : 'Error consultando estado');
+
+        if (isRetryablePollingError(err) && consecutiveErrors < MAX_TRANSIENT_RETRIES) {
+          consecutiveErrors += 1;
+          setTransientRetries(consecutiveErrors);
+          scheduleNext();
+          return;
+        }
+
+        onFailed(
+          err instanceof Error ? err.message : 'Error consultando estado'
+        );
       }
     };
 
     poll();
-    const timer = setInterval(poll, 2000);
+
     return () => {
       active = false;
-      clearInterval(timer);
+      if (timerId) {
+        clearTimeout(timerId);
+      }
     };
   }, [jobId, onCompleted, onFailed]);
 
@@ -71,6 +109,16 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
           </span>
         </div>
       )}
+
+      {transientRetries > 0 && (
+        <div className="mb-3 flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+          <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
+          <span>
+            Conexión inestable. Reintentando consulta ({transientRetries}/{MAX_TRANSIENT_RETRIES})...
+          </span>
+        </div>
+      )}
+
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           {statusData?.status === 'COMPLETED' ? (

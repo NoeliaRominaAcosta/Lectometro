@@ -1,4 +1,4 @@
-import React, { useCallback, useReducer, useState } from 'react';
+import React, { useCallback, useEffect, useReducer, useState } from 'react';
 import { computeFileSha256 } from '../../utils/fileHash';
 import {
   ApiProblemError,
@@ -18,10 +18,11 @@ import {
 } from 'lucide-react';
 
 const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+const ACTIVE_JOB_STORAGE_KEY = 'rw_active_import_job_v1';
 
-type SourceFormat = 'AUTO' | 'GOODREADS' | 'STORYGRAPH';
+export type SourceFormat = 'AUTO' | 'GOODREADS' | 'STORYGRAPH';
 
-type UploaderState =
+export type UploaderState =
   | { phase: 'IDLE'; sourceFormat: SourceFormat }
   | { phase: 'COMPUTING_HASH'; file: File; sourceFormat: SourceFormat }
   | {
@@ -46,7 +47,7 @@ type UploaderState =
     }
   | { phase: 'ERROR'; message: string };
 
-type UploaderAction =
+export type UploaderAction =
   | { type: 'SET_FORMAT'; format: SourceFormat }
   | { type: 'START_HASH'; file: File; format: SourceFormat }
   | {
@@ -71,7 +72,7 @@ type UploaderAction =
   | { type: 'FAIL'; message: string }
   | { type: 'RESET' };
 
-function uploaderReducer(
+export function uploaderReducer(
   state: UploaderState,
   action: UploaderAction
 ): UploaderState {
@@ -163,12 +164,58 @@ interface CsvDropzoneProps {
   onOpenWrapped: () => void;
 }
 
+function readActiveJobFromSession(): UploaderState {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
+    if (!raw) {
+      return { phase: 'IDLE', sourceFormat: 'AUTO' };
+    }
+    const parsed = JSON.parse(raw) as {
+      jobId?: string;
+      fileName?: string;
+      resumedFromConflict?: boolean;
+    };
+    if (typeof parsed.jobId === 'string' && parsed.jobId.length > 0) {
+      return {
+        phase: 'POLLING_STATUS',
+        jobId: parsed.jobId,
+        fileName: parsed.fileName || 'import.csv',
+        resumedFromConflict: Boolean(parsed.resumedFromConflict),
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return { phase: 'IDLE', sourceFormat: 'AUTO' };
+}
+
 export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
-  const [state, dispatch] = useReducer(uploaderReducer, {
-    phase: 'IDLE',
-    sourceFormat: 'AUTO',
-  });
+  const [state, dispatch] = useReducer(
+    uploaderReducer,
+    undefined,
+    readActiveJobFromSession
+  );
   const [isDragging, setIsDragging] = useState(false);
+
+  // Persistir el job activo en sessionStorage para retomar polling tras recargar la pestaña
+  useEffect(() => {
+    try {
+      if (state.phase === 'POLLING_STATUS') {
+        sessionStorage.setItem(
+          ACTIVE_JOB_STORAGE_KEY,
+          JSON.stringify({
+            jobId: state.jobId,
+            fileName: state.fileName,
+            resumedFromConflict: state.resumedFromConflict,
+          })
+        );
+      } else {
+        sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [state]);
 
   const handleFileSelected = async (file: File) => {
     const currentFormat =
