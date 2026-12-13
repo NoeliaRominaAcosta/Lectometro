@@ -6,6 +6,7 @@ import com.lectometro.readingwrapped.analytics.AnalyticsService;
 import com.lectometro.readingwrapped.analytics.WrappedPayload;
 import com.lectometro.readingwrapped.catalog.Book;
 import com.lectometro.readingwrapped.catalog.BookDto;
+import com.lectometro.readingwrapped.catalog.BookEnrichmentRetryWorker;
 import com.lectometro.readingwrapped.catalog.BookEnrichmentStatus;
 import com.lectometro.readingwrapped.catalog.BookJdbcRepository;
 import com.lectometro.readingwrapped.catalog.CatalogService;
@@ -25,24 +26,44 @@ import com.lectometro.readingwrapped.shared.AuthController;
 import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
 import com.lectometro.readingwrapped.shared.UnauthorizedException;
 import com.lectometro.readingwrapped.shared.UserContextResolver;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.StringReader;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignRequest;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class CoreDomainTests {
 
@@ -286,24 +307,47 @@ class CoreDomainTests {
 
     @Test
     void testBookEnrichmentRetryJobAndWorker() {
-        List<BookDto> upsertedBooks = new java.util.ArrayList<>();
+        UUID duneId = UUID.randomUUID();
+        UUID stormlightId = UUID.randomUUID();
+        UUID rareId = UUID.randomUUID();
+        UUID readerA = UUID.randomUUID();
+        UUID readerB = UUID.randomUUID();
+
+        List<BookDto> upsertedBooks = new ArrayList<>();
+        List<UUID> retryAttemptRecordedIds = new ArrayList<>();
+        List<String> invalidatedUserYears = new ArrayList<>();
+        List<String> recalculatedUserYears = new ArrayList<>();
+
         BookJdbcRepository bookRepository = new BookJdbcRepository(null) {
             @Override
             public List<BookDto> findBooksNeedingEnrichment(int limit) {
                 return List.of(
                         // Libro 1: En PENDING_RETRY -> OpenLibrary ahora responde OK (transiciona a ENRICHED)
                         new BookDto(
-                                UUID.randomUUID(), "9780441172719", "Dune", "Frank Herbert", null, 250,
+                                duneId, "9780441172719", "Dune", "Frank Herbert", null, 250,
                                 List.of("General Fiction"), null, 1965, true, "CSV_FALLBACK", null, Instant.now()),
                         // Libro 2: En PENDING_RETRY -> OpenLibrary sigue caído (503 -> permanece en PENDING_RETRY)
                         new BookDto(
-                                UUID.randomUUID(), "9788466657662", "El camino de los reyes", "Brandon Sanderson", null, 1200,
+                                stormlightId, "9788466657662", "El camino de los reyes", "Brandon Sanderson", null, 1200,
                                 List.of("General Fiction"), null, 2010, true, "CSV_FALLBACK", null, Instant.now()),
                         // Libro 3: En PENDING_RETRY -> OpenLibrary devuelve 404 / {} (transiciona a NOT_APPLICABLE)
                         new BookDto(
-                                UUID.randomUUID(), "9789999999999", "Edición Rara", "Autor Indie", null, 200,
+                                rareId, "9789999999999", "Edición Rara", "Autor Indie", null, 200,
                                 List.of("General Fiction"), null, 2022, true, "CSV_FALLBACK", null, Instant.now())
                 );
+            }
+
+            @Override
+            public void recordEnrichmentRetryAttempt(UUID bookId) {
+                retryAttemptRecordedIds.add(bookId);
+            }
+
+            @Override
+            public List<UserYear> findAffectedUserYearsByBookId(UUID bookId) {
+                if (duneId.equals(bookId)) {
+                    return List.of(new UserYear(readerA, 2026), new UserYear(readerB, 2025));
+                }
+                return List.of();
             }
 
             @Override
@@ -319,8 +363,9 @@ class CoreDomainTests {
                     boolean needsEnrichment,
                     String source,
                     UUID createdByUserId) {
+                UUID resolvedId = "9780441172719".equals(isbn13) ? duneId : rareId;
                 BookDto saved = new BookDto(
-                        UUID.randomUUID(), isbn13, title, author, description, pageCount,
+                        resolvedId, isbn13, title, author, description, pageCount,
                         genres, coverUrl, publishYear, needsEnrichment, source, createdByUserId, Instant.now());
                 upsertedBooks.add(saved);
                 return saved;
@@ -355,6 +400,18 @@ class CoreDomainTests {
             }
         };
 
+        AnalyticsService analyticsService = new AnalyticsService(null, null, new ObjectMapper()) {
+            @Override
+            public void invalidateUserWrappedCache(UUID userId, int year) {
+                invalidatedUserYears.add(userId + ":" + year);
+            }
+
+            @Override
+            public void recalculateAndCacheWrappedAsync(UUID userId, int year) {
+                recalculatedUserYears.add(userId + ":" + year);
+            }
+        };
+
         StringRedisTemplate redisTemplate = new StringRedisTemplate();
         CatalogService catalogService = new CatalogService(
                 bookRepository,
@@ -363,12 +420,14 @@ class CoreDomainTests {
                 new ObjectMapper().findAndRegisterModules(),
                 null,
                 null,
-                null
+                analyticsService
         );
 
         int resolved = catalogService.retryPendingBookEnrichments(25);
         assertEquals(2, resolved, "Solo los libros que pasan a ENRICHED o NOT_APPLICABLE deben contarse como resueltos");
-        assertEquals(2, upsertedBooks.size(), "El libro que sigue en PENDING_RETRY no debe generar escritura innecesaria");
+        assertEquals(2, upsertedBooks.size(), "El libro que sigue en PENDING_RETRY no debe hacer upsert completo");
+        assertEquals(List.of(stormlightId), retryAttemptRecordedIds,
+                "El libro que sigue en PENDING_RETRY debe registrar intento para rotar al final de la cola");
 
         BookDto resolvedDune = upsertedBooks.get(0);
         assertEquals("9780441172719", resolvedDune.isbn13());
@@ -381,6 +440,10 @@ class CoreDomainTests {
         assertEquals("9789999999999", resolvedRare.isbn13());
         assertFalse(resolvedRare.needsEnrichment());
         assertEquals("CSV_FALLBACK", resolvedRare.source());
+
+        // Los usuarios que leyeron el libro recién enriquecido deben invalidar y recalcular su Wrapped
+        assertEquals(List.of(readerA + ":2026", readerB + ":2025"), invalidatedUserYears);
+        assertEquals(List.of(readerA + ":2026", readerB + ":2025"), recalculatedUserYears);
     }
 
     @Test
@@ -601,5 +664,163 @@ class CoreDomainTests {
         } finally {
             TransactionSynchronizationManager.clearSynchronization();
         }
+    }
+
+    @Test
+    void testAnalyticsServicePropagatesDatabasePersistenceFailure() {
+        org.springframework.jdbc.core.JdbcTemplate failingJdbc = new org.springframework.jdbc.core.JdbcTemplate() {
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                return List.of();
+            }
+
+            @Override
+            public int update(String sql, Object... args) {
+                throw new DataAccessResourceFailureException("PostgreSQL connection refused");
+            }
+        };
+
+        AnalyticsService analyticsService = new AnalyticsService(
+                failingJdbc, new StringRedisTemplate(), new ObjectMapper().findAndRegisterModules());
+
+        assertThrows(
+                DataAccessResourceFailureException.class,
+                () -> analyticsService.recalculateAndCacheWrapped(UUID.randomUUID(), 2026),
+                "Fallo persistiendo wrapped_snapshots en PostgreSQL debe propagarse y no silenciarse"
+        );
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testRequestPresignedUrlReleasesRedisLockAndFailsOrphanJobOnError() {
+        UUID userId = UUID.randomUUID();
+        String sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        String expectedLockKey = IngestionService.buildUploadLockKey(userId, sha256);
+
+        // Escenario 1: createJob() falla -> debe liberar el lock Redis con el ownerToken (jobId)
+        StringRedisTemplate redis1 = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps1 = mock(ValueOperations.class);
+        when(redis1.opsForValue()).thenReturn(valueOps1);
+        when(valueOps1.setIfAbsent(eq(expectedLockKey), any(String.class), any())).thenReturn(true);
+
+        ImportJobRepository failingRepo = new ImportJobRepository(null, new ObjectMapper()) {
+            @Override
+            public void createJob(UUID jobId, UUID uId, String hash, String s3Key) {
+                throw new DataAccessResourceFailureException("DB down");
+            }
+        };
+
+        IngestionService service1 = new IngestionService(failingRepo, redis1, mock(S3Presigner.class));
+        assertThrows(DataAccessResourceFailureException.class,
+                () -> service1.requestPresignedUrl(userId, "export.csv", sha256, 1024, "GOODREADS"));
+
+        ArgumentCaptor<String> ownerTokenCaptor1 = ArgumentCaptor.forClass(String.class);
+        verify(valueOps1).setIfAbsent(eq(expectedLockKey), ownerTokenCaptor1.capture(), any());
+        verify(redis1).execute(any(RedisScript.class), eq(List.of(expectedLockKey)), eq(ownerTokenCaptor1.getValue()));
+
+        // Escenario 2: createJob() ok pero S3Presigner falla -> libera lock Redis y marca job huérfano FAILED
+        StringRedisTemplate redis2 = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps2 = mock(ValueOperations.class);
+        when(redis2.opsForValue()).thenReturn(valueOps2);
+        when(valueOps2.setIfAbsent(eq(expectedLockKey), any(String.class), any())).thenReturn(true);
+
+        AtomicReference<ImportJobStatus> finalizedStatus = new AtomicReference<>();
+        ImportJobRepository trackingRepo = new ImportJobRepository(null, new ObjectMapper()) {
+            @Override
+            public void createJob(UUID jobId, UUID uId, String hash, String s3Key) {
+                // Simula inserción exitosa
+            }
+
+            @Override
+            public boolean finalizeJob(
+                    UUID jobId,
+                    ImportJobStatus expectedCurrent,
+                    ImportJobStatus finalStatus,
+                    int totalRows,
+                    int processedRows,
+                    int failedRows,
+                    List<ImportJobDto.RowErrorDetail> errors) {
+                finalizedStatus.set(finalStatus);
+                return true;
+            }
+        };
+
+        S3Presigner failingPresigner = mock(S3Presigner.class);
+        when(failingPresigner.presignPutObject(any(PutObjectPresignRequest.class)))
+                .thenThrow(new IllegalStateException("S3 presigner unavailable"));
+
+        IngestionService service2 = new IngestionService(trackingRepo, redis2, failingPresigner);
+        assertThrows(IllegalStateException.class,
+                () -> service2.requestPresignedUrl(userId, "export.csv", sha256, 1024, "GOODREADS"));
+
+        ArgumentCaptor<String> ownerTokenCaptor2 = ArgumentCaptor.forClass(String.class);
+        verify(valueOps2).setIfAbsent(eq(expectedLockKey), ownerTokenCaptor2.capture(), any());
+        verify(redis2).execute(any(RedisScript.class), eq(List.of(expectedLockKey)), eq(ownerTokenCaptor2.getValue()));
+        assertEquals(ImportJobStatus.FAILED, finalizedStatus.get());
+    }
+
+    @Test
+    void testStripUtf8BomHandlesBomAndPlainCsvStreams() throws Exception {
+        String rawGoodreads =
+                "Book Id,Title,Author,ISBN,ISBN13,My Rating,Number of Pages,Original Publication Year,Date Read,Date Added,Exclusive Shelf\n"
+                        + "101,Dune,Frank Herbert,=\"0441172717\",=\"9780441172719\",5,688,1965,2026/07/15,2026/01/01,read\n";
+        byte[] utf8Bytes = rawGoodreads.getBytes(StandardCharsets.UTF_8);
+        byte[] withBom = new byte[3 + utf8Bytes.length];
+        withBom[0] = (byte) 0xEF;
+        withBom[1] = (byte) 0xBB;
+        withBom[2] = (byte) 0xBF;
+        System.arraycopy(utf8Bytes, 0, withBom, 3, utf8Bytes.length);
+
+        GoodreadsCsvParser goodreadsParser = new GoodreadsCsvParser();
+        try (InputStream clean = ImportWorkerListener.stripUtf8Bom(new ByteArrayInputStream(withBom));
+             CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).build()
+                     .parse(new InputStreamReader(clean, StandardCharsets.UTF_8))) {
+            assertTrue(parser.getHeaderMap().containsKey("Book Id"),
+                    "El encabezado inicial no debe conservar el carácter BOM \\uFEFF");
+            assertTrue(goodreadsParser.supportsHeaders(parser.getHeaderMap().keySet()));
+            ParsedBookRow parsed = goodreadsParser.parseRecord(1, parser.getRecords().getFirst());
+            assertTrue(parsed.shouldProcess());
+            assertEquals("Dune", parsed.title());
+        }
+
+        // Stream sin BOM debe llegar intacto (incluyendo streams muy cortos < 3 bytes)
+        try (InputStream cleanShort = ImportWorkerListener.stripUtf8Bom(
+                new ByteArrayInputStream("OK".getBytes(StandardCharsets.UTF_8)))) {
+            assertEquals("OK", new String(cleanShort.readAllBytes(), StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void testBookEntityTimestampColumnsUseJdbcTimestampType() throws Exception {
+        JdbcTypeCode createdAtType = Book.class.getDeclaredField("createdAt").getAnnotation(JdbcTypeCode.class);
+        assertNotNull(createdAtType, "Book.createdAt debe declarar @JdbcTypeCode para compatibilidad con TIMESTAMP en Hibernate 6");
+        assertEquals(SqlTypes.TIMESTAMP, createdAtType.value());
+
+        JdbcTypeCode lastAttemptType = Book.class.getDeclaredField("lastEnrichmentAttemptAt").getAnnotation(JdbcTypeCode.class);
+        assertNotNull(lastAttemptType);
+        assertEquals(SqlTypes.TIMESTAMP, lastAttemptType.value());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testBookEnrichmentRetryWorkerUsesSafeOwnerTokenLockRelease() {
+        CatalogService catalogService = mock(CatalogService.class);
+        StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(redisTemplate.opsForValue()).thenReturn(valueOps);
+        when(valueOps.setIfAbsent(eq("catalog:enrichment:retry:lock"), any(String.class), any())).thenReturn(true);
+
+        BookEnrichmentRetryWorker worker = new BookEnrichmentRetryWorker(catalogService, redisTemplate, 25);
+        worker.runEnrichmentRetryCycle();
+
+        ArgumentCaptor<String> ownerTokenCaptor = ArgumentCaptor.forClass(String.class);
+        verify(valueOps).setIfAbsent(eq("catalog:enrichment:retry:lock"), ownerTokenCaptor.capture(), any());
+        verify(catalogService).retryPendingBookEnrichments(25);
+        verify(redisTemplate).execute(
+                any(RedisScript.class),
+                eq(List.of("catalog:enrichment:retry:lock")),
+                eq(ownerTokenCaptor.getValue())
+        );
+        verify(redisTemplate, never()).delete("catalog:enrichment:retry:lock");
     }
 }

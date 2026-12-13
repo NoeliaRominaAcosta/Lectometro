@@ -52,8 +52,16 @@ public class Book {
     @Column(name = "created_by_user_id")
     private UUID createdByUserId;
 
+    @JdbcTypeCode(SqlTypes.TIMESTAMP)
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
+
+    @Column(name = "enrichment_retry_count", nullable = false)
+    private int enrichmentRetryCount;
+
+    @JdbcTypeCode(SqlTypes.TIMESTAMP)
+    @Column(name = "last_enrichment_attempt_at")
+    private Instant lastEnrichmentAttemptAt;
 
     protected Book() {}
 
@@ -84,6 +92,8 @@ public class Book {
         this.source = source;
         this.createdByUserId = createdByUserId;
         this.createdAt = createdAt;
+        this.enrichmentRetryCount = 0;
+        this.lastEnrichmentAttemptAt = null;
     }
 
     public BookDto toDto() {
@@ -154,5 +164,13 @@ public class Book {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public int getEnrichmentRetryCount() {
+        return enrichmentRetryCount;
+    }
+
+    public Instant getLastEnrichmentAttemptAt() {
+        return lastEnrichmentAttemptAt;
     }
 }

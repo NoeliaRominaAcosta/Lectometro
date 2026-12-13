@@ -1,128 +1,167 @@
-En esta aplicación evitamos que se dupliquen libros en el catálogo global (books) y en las lecturas del usuario (user_reads) combinando 4 capas de defensa, tanto si el libro entra por un CSV como si alguien lo crea a mano
-en el Catálogo Comunitario:                                                                                                                                                                                                   
-──────
-1. Identificador Único Determinístico: ISBN-13 o SYNTH-{hash}
+# Reading Wrapped — Backend (Lectómetro)
 
-El mayor problema al importar libros es que un mismo libro puede venir:
+Motor backend para **Reading Wrapped y Análisis de Hábitos Lectores**, construido con **Java 21** y **Spring Boot 3.3.5** bajo una arquitectura de **Monolito Modular** orientada a eventos, streaming CSV y CQRS ligero.
 
-• Con formato sucio de Goodreads (="9780441172719").                                                                                                                                                                          
-• Con un ISBN-10 viejo (0441172717) en lugar de ISBN-13 (9780441172719).                                                                                                                                                      
-• Sin ningún ISBN (ediciones indie, libros viejos o de Kindle).
+La especificación técnica completa se encuentra en [BACKEND_SPEC.md](./BACKEND_SPEC.md).
 
-La clase src/main/java/com/lectometro/readingwrapped/catalog/IsbnResolver.java:15-97 unifica todo esto antes de tocar la base de datos:
+---
 
-1. Limpia basura: quita los =" " y deja solo dígitos.
-2. Convierte ISBN-10 a ISBN-13: si un usuario sube el ISBN-10 de Dune (0441172717) y otro usuario sube el ISBN-13 (9780441172719), el sistema convierte el primero a 9780441172719 para que ambos apunten exactamente al mismo
-   código.
-3. Genera un ISBN Sintético determinístico (SYNTH-...) si no tiene ISBN:                                                                                                                                                      
-   • Toma el título y el autor, los pasa a minúsculas, les quita tildes/acentos y espacios dobles ("  Nuestra PARTE de noche " + "Mariana Enríquez" → "nuestra parte de noche|mariana enriquez").                            
-   • Le calcula el hash SHA-256 y arma SYNTH- + 14 caracteres hexadecimales.                                                                                                                                                 
-   • Así, si dos personas distintas cargan el mismo libro sin ISBN (incluso con mayúsculas o tildes distintas), a ambos les da exactamente el mismo código SYNTH-....
+## 1. Arquitectura y Stack Implementado
 
-──────
-2. Búsqueda Previa en el Catálogo (En vivo y por Cache-Aside)
+* **Runtime y Framework:** Java 21 (Virtual Threads habilitados con `spring.threads.virtual.enabled=true`), Spring Boot 3.3.5.
+* **Base de Datos y Migraciones:** PostgreSQL + Flyway (`V1__initial_schema.sql`, `V2__books_trgm_search_index.sql` con índices GIN `pg_trgm` y `V3__books_enrichment_retry_tracking.sql` para control de reintentos sin starvation).
+* **Caché y Locks Distribuidos:** Redis (`book:isbn:{isbn13}`, `import:lock:{userId}:{fileSha256}`, `import:worker:exec:{userId}:{fileSha256}`, `wrapped:{userId}:{year}`, `wrapped:share:{shareToken}`, `catalog:enrichment:retry:lock`).
+* **Ingesta Asíncrona (AWS):** Spring Cloud AWS (`S3Presigner`, `S3Client` en streaming, `@SqsListener`) aplicando *Claim Check Pattern* + *Competing Consumers* + DLQ.
+* **Resiliencia:** Resilience4j (`CircuitBreaker` → `Retry` con exponential backoff + jitter → `RateLimiter`) protegiendo la integración con OpenLibrary.
+* **Errores Estándar:** RFC 7807 (`ProblemDetail`) centralizado en `GlobalExceptionHandler`.
+* **Observabilidad:** Spring Boot Actuator (`/actuator/health/liveness`, `/actuator/health/readiness`, `metrics`, `circuitbreakers`, `circuitbreakerevents`).
 
-• Cuando el usuario quiere cargar un libro manual:                                                                                                                                                                            
-El endpoint GET /api/v1/catalog/books/search?q=... (src/main/java/com/lectometro/readingwrapped/catalog/CatalogController.java:34-37 y src/main/java/com/lectometro/readingwrapped/catalog/BookJdbcRepository.java:64-76)     
-permite al frontend buscar en vivo por título, autor o ISBN (usando el índice idx_books_title_author) para que el usuario seleccione el libro existente en vez de crearlo de nuevo.                                           
-• Cuando el Worker procesa un CSV:                                                                                                                                                                                            
-En src/main/java/com/lectometro/readingwrapped/catalog/CatalogService.java:75-91, antes de intentar crear o pedir el libro a OpenLibrary:                                                                                     
-1. Primero se fija si book:isbn:{isbn13} ya existe en Redis (~1 ms). Si está, devuelve ese libro existente.                                                                                                               
-2. Si no está en Redis, hace SELECT * FROM books WHERE isbn13 = ? en PostgreSQL. Si ya existe, lo devuelve y lo guarda en Redis.
+### Estructura de Paquetes (`src/main/java/com/lectometro/readingwrapped/`)
 
-──────
-3. Restricción UNIQUE + ON CONFLICT DO UPDATE (Upsert) en PostgreSQL
+| Paquete | Responsabilidad | Componentes principales |
+| :--- | :--- | :--- |
+| `ingestion` | Presigned URLs, estado de jobs, listener SQS y parseo CSV en streaming | `ImportController`, `IngestionService`, `ImportWorkerListener`, `ImportJobRepository`, `ImportJobStatus`, `GoodreadsCsvParser`, `StoryGraphCsvParser` |
+| `catalog` | Catálogo global/comunitario, resolución ISBN, OpenLibrary y re-enriquecimiento | `CatalogController`, `CatalogService`, `Book`, `BookJdbcRepository`, `IsbnResolver`, `OpenLibraryClient`, `BookEnrichmentStatus`, `BookEnrichmentRetryWorker` |
+| `analytics` | Cálculo del Wrapped anual, rachas, arquetipos y snapshots CQRS | `WrappedController`, `AnalyticsService`, `WrappedPayload` |
+| `shared` | Configuración AWS/HTTP/CORS, sesión anónima/JWT y manejo de errores | `AuthController`, `UserContextResolver`, `AwsConfig`, `AppConfig`, `GlobalExceptionHandler` |
 
-¿Qué pasa si dos usuarios suben el mismo libro al mismo milisegundo, o alguien intenta dar de alta manualmente en POST /api/v1/catalog/books un libro que ya existía?
+---
 
-1. A nivel esquema SQL (src/main/resources/db/migration/V1__initial_schema.sql:26):                                                                                                                                           
-   La columna isbn13 de la tabla books tiene la restricción UNIQUE:                                                                                                                                                              
-   isbn13 VARCHAR(20) NOT NULL UNIQUE                                                                                                                                                                                          
-   Es físicamente imposible que PostgreSQL guarde dos filas con el mismo isbn13 (o el mismo SYNTH-...).
-2. A nivel query (Upsert con COALESCE) en src/main/java/com/lectometro/readingwrapped/catalog/BookJdbcRepository.java:101-129:                                                                                                
-   En lugar de hacer un INSERT común que fallaría con error de clave duplicada, hacemos un Upsert inteligente:                                                                                                                   
-   INSERT INTO books (id, isbn13, title, author, description, page_count, genres, cover_url, ...)                                                                                                                              
-   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ...)                                                                                                                                                                                        
-   ON CONFLICT (isbn13) DO UPDATE SET                                                                                                                                                                                          
-   description = COALESCE(books.description, EXCLUDED.description),                                                                                                                                                        
-   page_count  = COALESCE(books.page_count, EXCLUDED.page_count),                                                                                                                                                          
-   cover_url   = COALESCE(books.cover_url, EXCLUDED.cover_url),                                                                                                                                                            
-   ...                                                                                                                                                                                                                     
-   RETURNING *
+## 2. Endpoints REST Implementados (`/api/v1`)
 
-   • ¿Qué logra ese COALESCE? Si el libro ya existía en nuestra librería, no crea otro libro ni pisa los datos buenos que ya tenía (como la portada o la descripción); únicamente rellena los campos que estuvieran en NULL y
-   devuelve el libro existente con su id original.
+### Autenticación y Sesiones Anónimas
+* **`POST /api/v1/auth/guest-session`** (`201 Created`): Emite un `userId`, un `signedGuestId` (`<uuid>.<hmac>`) y un JWT HS256 (`token`) con expiración configurable. Si el cliente ya envía una sesión válida en `X-User-Id` o `Authorization`, conserva su `userId`.
 
-──────
-4. Idempotencia en el Historial del Usuario (user_reads)
+### Ingesta de CSV
+* **`POST /api/v1/imports/presigned-url`** (`201 Created` / `409 Conflict`): Valida `fileSha256`, `fileSizeBytes <= 5 MB` y `sourceFormat`; adquiere el lock de idempotencia en Redis (`import:lock:{userId}:{fileSha256}`, TTL 10 min) y devuelve una Presigned URL S3 válida por 300s con clave `uploads/{userId}/{jobId}.csv`. Si ya existe una importación activa para ese hash, responde `409 Conflict` con el `jobId` en curso.
+* **`GET /api/v1/imports/{jobId}/status`** (`200 OK`): Devuelve estado (`PENDING`, `PROCESSING`, `COMPLETED`, `PARTIAL_SUCCESS`, `FAILED`), métricas de progreso y detalle de filas fallidas (validando ownership del usuario).
 
-Además de no duplicar el libro en el catálogo general (books), también evitamos que un usuario se duplique a sí mismo la lectura de ese libro:
+### Reading Wrapped (CQRS)
+* **`GET /api/v1/wrapped/{year}`** (`200 OK`): Sirve el snapshot anual desde Redis (`wrapped:{userId}:{year}`, TTL 24h) o PostgreSQL (`wrapped_snapshots`). Si existen lecturas para ese año sin snapshot generado, lo calcula y cachea al vuelo.
+* **`POST /api/v1/wrapped/{year}/share`** (`200 OK`): Genera o recupera el `shareToken` y `shareUrl` público de solo lectura.
+* **`GET /api/v1/wrapped/shared/{shareToken}`** (`200 OK`): Devuelve el Wrapped público compartido (cacheado en Redis bajo `wrapped:share:{shareToken}`).
 
-• En src/main/resources/db/migration/V1__initial_schema.sql:51 la tabla user_reads tiene una clave única compuesta:                                                                                                           
-CONSTRAINT uk_user_book_date UNIQUE (user_id, book_id, date_read)
+### Catálogo Comunitario
+* **`GET /api/v1/catalog/books/search?q={query}`** (`200 OK`): Busca libros por título, autor o ISBN usando índices `idx_books_title_author` y GIN `pg_trgm`.
+* **`POST /api/v1/catalog/books/cover-upload-url`** (`201 Created`): Emite una Presigned URL S3 (`covers/{bookId}.{ext}`, 300s) para imágenes `image/webp`, `image/jpeg` o `image/png` (`<= 1 MB`) y devuelve la URL pública de CDN.
+* **`POST /api/v1/catalog/books`** (`201 Created`): Registra/actualiza un libro comunitario (`source = 'COMMUNITY'`) de forma transaccional, calienta Redis (`book:isbn:{isbn13}`, TTL 30 días) y, si `markAsRead.enabled == true`, hace upsert en `user_reads` y dispara tras el commit (`afterCommit`) la invalidación y recálculo `@Async` del Wrapped del año correspondiente.
 
-• Y tanto en el Worker (src/main/java/com/lectometro/readingwrapped/ingestion/ImportWorkerListener.java:257-261) como en el alta manual (src/main/java/com/lectometro/readingwrapped/catalog/CatalogService.java:207-212) se  
-inserta con ON CONFLICT (user_id, book_id, date_read) DO UPDATE. Si el usuario sube el mismo CSV 10 veces, siempre tendrá 1 solo registro de esa lectura.                                                                     
+---
 
-1. ¿Cómo funciona la sintaxis ${VARIABLE:valor_por_defecto} en Spring Boot?
+## 3. Workers y Lógica de Dominio Implementada
 
-En src/main/resources/application.yml:71-76:
+### Worker de Importación (`ImportWorkerListener`)
+1. Escucha eventos `s3:ObjectCreated` en la cola SQS `reading-imports-queue` (ignora `s3:TestEvent` y lanza excepción ante claves malformadas/poison pills para reintento y derivación a DLQ).
+2. Adquiere lock de ejecución `import:worker:exec:{userId}:{fileSha256}` (TTL 10 min) y aplica transición optimista en PostgreSQL (`PENDING → PROCESSING`).
+3. Descarga el archivo desde S3 en streaming (`ResponseInputStream` → Apache Commons CSV) sin cargar el CSV completo en memoria.
+4. Selecciona automáticamente la estrategia de parseo según las cabeceras:
+   * **`GoodreadsCsvParser`**: filtra `Exclusive Shelf = read` con `Date Read` válido, limpia ISBNs `="978..."`.
+   * **`StoryGraphCsvParser`**: filtra `Read Status = read`, soporta fechas simples, rangos ISO/slash y relecturas separadas por coma.
+5. Enriquecimiento *Cache-Aside* (Redis → PostgreSQL → OpenLibrary protegido por Resilience4j) y fallback `CSV_FALLBACK` (`PENDING_RETRY` ante fallos temporales `503`/`429`/timeout/Circuit Breaker abierto; `NOT_APPLICABLE` ante `404` o `SYNTH-*`).
+6. Persiste lecturas con idempotencia dura en `user_reads`, pre-calcula `wrapped_snapshots` para cada año afectado y finaliza el job (`COMPLETED`, `PARTIAL_SUCCESS` o `FAILED`).
 
-      security:                                                                                                                                                                                                                 
-        jwt-secret: ${JWT_SECRET:reading-wrapped-default-hmac-sha256-secret-key-2026}                                                                                                                                           
-      api:                                                                                                                                                                                                                      
-        enabled: ${API_ENABLED:true}                                                                                                                                                                                            
+### Worker de Re-enriquecimiento (`BookEnrichmentRetryWorker`)
+* Ejecuta periódicamente (`app.catalog.enrichment-retry.fixed-delay-ms`, default 60s) con lock distribuido en Redis (`catalog:enrichment:retry:lock`) para reintentar lotes de libros con `needs_enrichment = true` (`PENDING_RETRY`), transicionándolos a `ENRICHED` o `NOT_APPLICABLE` según la respuesta de OpenLibrary.
 
-• Lo que está a la izquierda de los : (JWT_SECRET y API_ENABLED) es el nombre de una variable de entorno del sistema operativo o contenedor Docker.                                                                           
-• Lo que está a la derecha de los : es el valor de respaldo (fallback) para desarrollo local. Si no pasas ninguna variable de entorno al arrancar la app, Spring Boot usa ese valor por defecto para que la app no falle al   
-levantar en tu PC.                                                                                                                                                                                                            
-──────
-2. ¿Qué es JWT_SECRET? ¿Es una credencial de AWS?
+### Reglas Determinísticas de Arquetipo Lector (`AnalyticsService`)
+Evaluadas en orden estricto de prioridad (1 a 6):
+1. `TOME_DEVOURER` (`avgPages >= 500` y `totalBooks >= 10`)
+2. `SPRINTER_READER` (`totalBooks >= 50` y `avgPages < 280`)
+3. `GENRE_SPECIALIST` (`topGenre.percentage >= 60.0`)
+4. `AUTHOR_LOYALIST` (`topAuthor.booksRead >= 5`)
+5. `HARSH_CRITIC` (`averageRatingGiven <= 2.8`)
+6. `ECLECTIC_EXPLORER` (default)
 
-No es una credencial de AWS (no es un AWS_ACCESS_KEY_ID). Es una llave secreta propia de tu aplicación (una cadena aleatoria larga, de al menos 32 bytes / 256 bits) que usa tu backend en                                    
-src/main/java/com/lectometro/readingwrapped/shared/UserContextResolver.java para firmar y verificar criptográficamente (HMAC-SHA256) los tokens de sesión de tus usuarios.
+---
 
-¿De dónde la vas a sacar?
+## 4. Defensa Anti-Duplicados en 4 Capas
 
-1. En tu PC (Local / Docker Compose):                                                                                                                                                                                         
-   • No necesitas hacer nada extra para probar: si no defines JWT_SECRET, usa el valor por defecto reading-wrapped-default-hmac-sha256-secret-key-2026 (o puedes generarte una cadena con openssl rand -hex 32 y ponerla en  
-   el docker-compose.yml).
-2. En Producción / Staging (AWS):                                                                                                                                                                                             
-   • Nunca debes usar la llave por defecto que está escrita en el código, porque cualquiera que vea el repositorio podría falsificar tokens JWT.                                                                             
-   • ¿Cómo se guarda en AWS? Tienes dos opciones estándar en AWS:                                                                                                                                                            
-   • Opción A (AWS Systems Manager Parameter Store SecureString o AWS Secrets Manager): Creas el secreto en AWS (por ejemplo con Terraform: aws_ssm_parameter o aws_secretsmanager_secret con un random_password generado
-   por Terraform) y en la definición de tu contenedor (ECS Task Definition o Kubernetes Secret) le dices a AWS que lo inyecte como la variable de entorno JWT_SECRET al arrancar el contenedor.                          
-   • Opción B (Si más adelante usas AWS Cognito o Google OAuth2): En ese caso, en vez de una clave simétrica JWT_SECRET, AWS Cognito te da una URL pública (issuer-uri / jwks-uri) con llaves públicas RSA para verificar
-   los tokens emitidos por Cognito.
+Tanto las importaciones CSV como las altas manuales en el Catálogo Comunitario evitan duplicar libros (`books`) y lecturas (`user_reads`) mediante 4 capas:
 
+1. **Identificador Único Determinístico (`IsbnResolver`):**
+   * Limpia caracteres de exportación de Goodreads (`="9780441172719"` → `9780441172719`).
+   * Convierte ISBN-10 a ISBN-13 (`0441172717` → `9780441172719`).
+   * Si no existe ISBN, genera un código sintético determinístico `SYNTH-{14_chars_sha256}` normalizando título y autor (minúsculas, sin acentos ni espacios duplicados).
+2. **Búsqueda Previa y Cache-Aside:**
+   * En alta manual: `GET /api/v1/catalog/books/search?q=...` permite localizar libros existentes antes de crearlos.
+   * En el worker: `CatalogService.resolveOrEnrichBook` consulta primero Redis (`book:isbn:{isbn13}`) y luego PostgreSQL antes de llamar a OpenLibrary.
+3. **Restricción `UNIQUE (isbn13)` + Upsert con `COALESCE`:**
+   * `books.isbn13` es `UNIQUE` en PostgreSQL.
+   * `BookJdbcRepository.upsertBook` ejecuta `INSERT ... ON CONFLICT (isbn13) DO UPDATE` usando `COALESCE` para rellenar solo campos faltantes sin sobrescribir portadas o descripciones existentes (y actualizando géneros/páginas fallback cuando llega enriquecimiento real de `OPEN_LIBRARY` o `COMMUNITY`).
+4. **Idempotencia Dura en Lecturas (`user_reads`):**
+   * Clave única `uk_user_book_date UNIQUE (user_id, book_id, date_read)` con `ON CONFLICT DO UPDATE`, evitando duplicados ante re-subidas o entregas duplicadas de SQS.
 
-──────
-3. ¿Qué es API_ENABLED (y WORKER_ENABLED)?
+---
 
-Esto no es un secreto, es un interruptor de arquitectura (Feature/Role Toggle) para elegir cómo corre el contenedor:
+## 5. Perfiles, Variables de Entorno y Secretos
 
-Escenario                              │              API_ENABLED               │            WORKER_ENABLED             │ Qué hace el contenedor
-────────────────────────────────────────┼────────────────────────────────────────┼───────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────
-Local (docker-compose)                 │             true (default)             │            true (default)             │ Un solo contenedor hace todo: atiende las peticiones HTTP de React y además escucha la cola SQS.
-Contenedor api en AWS                  │                  true                  │                 false                 │ Solo expone los endpoints REST (/api/v1/...) detrás del Load Balancer. No consume mensajes de SQS.
-Contenedor worker en AWS               │                 false                  │                 true                  │ No expone endpoints de negocio; solo escucha la cola SQS (reading-imports-queue) y procesa CSVs.
+### Perfiles de Ejecución (`SPRING_PROFILES_ACTIVE`)
 
-(Nota: También puedes lograr exactamente lo mismo pasando la variable de entorno SPRING_PROFILES_ACTIVE=api o SPRING_PROFILES_ACTIVE=worker, porque ya dejamos ambos perfiles configurados al final de                        
-src/main/resources/application.yml:130-149).                                                                                                                                                                                  
-──────
-4. ¿Qué otros Secrets hay en el proyecto y cómo se manejan en AWS?
+| Escenario | Perfil / Flags | Comportamiento |
+| :--- | :--- | :--- |
+| **Desarrollo local (LocalStack)** | `local` (`API_ENABLED=true`, `WORKER_ENABLED=true`) | Corre API + Worker en un solo proceso apuntando a LocalStack (`http://localhost:4566`) con credenciales `test`/`test`. |
+| **Contenedor API (AWS)** | `api` (`API_ENABLED=true`, `WORKER_ENABLED=false`) | Expone los endpoints REST `/api/v1/**` detrás del ALB. No levanta los workers de ingesta ni re-enriquecimiento. |
+| **Contenedor Worker (AWS)** | `worker` (`API_ENABLED=false`, `WORKER_ENABLED=true`) | No expone endpoints de negocio; escucha `reading-imports-queue` y ejecuta `BookEnrichmentRetryWorker` (mantiene Actuator en puerto 8080 para probes). |
 
-Si miras todo tu src/main/resources/application.yml, hay 3 tipos de secretos/credenciales distintos:
+### Variables de Entorno Principales
 
-1. Credenciales de AWS (AWS_ACCESS_KEY_ID y AWS_SECRET_KEY):                                                                                                                                                                  
-   • En Local, valen test / test porque apuntan a LocalStack (http://localhost:4566).                                                                                                                                        
-   • En AWS Real, NO se usan access keys ni secrets. Como dice la Sección 8.2 de BACKEND_SPEC.md, en AWS al contenedor de ECS/EKS se le asigna un IAM Role (Task Role) con permisos s3:GetObject, s3:PutObject y sqs:*.      
-   • Detalle a tener en cuenta en código: En src/main/java/com/lectometro/readingwrapped/shared/AwsConfig.java:21-43, accessKey y secretKey tienen :test como valor por defecto (@Value("${spring.cloud.aws.credentials.     
-   access-key:test}")). Eso significa que si en AWS no pasas variables vacías (AWS_ACCESS_KEY_ID=""), va a usar "test" en vez de usar el IAM Role automático (DefaultCredentialsProvider).
-2. Contraseña de PostgreSQL (SPRING_DATASOURCE_PASSWORD):                                                                                                                                                                     
-   • En Local (docker-compose.yml), vale secreto.                                                                                                                                                                            
-   • En AWS (RDS), la genera Terraform al crear la instancia RDS y se inyecta al contenedor desde AWS Secrets Manager / SSM Parameter Store.
-3. Firma de Sesión (JWT_SECRET):                                                                                                                                                                                              
-   • Además de verificar el token cuando llega, si quieres que el backend le emita un token firmado al navegador la primera vez que entra un usuario anónimo (para que el frontend no mande un simple UUID sin firmar), haría
-   falta un pequeño endpoint (por ejemplo POST /api/v1/auth/guest-session) que llame a UserContextResolver.createSignedGuestSession(...) o createSignedJwt(...) y se lo devuelva al frontend.                                
-                               
+| Variable | Valor por defecto | Descripción |
+| :--- | :--- | :--- |
+| `SERVER_PORT` | `8080` | Puerto HTTP del servidor y Actuator. |
+| `SPRING_DATASOURCE_URL` | `jdbc:postgresql://localhost:5432/mi_db` | URL JDBC de PostgreSQL. |
+| `SPRING_DATASOURCE_USERNAME` | `postgres` | Usuario de PostgreSQL. |
+| `SPRING_DATASOURCE_PASSWORD` | `secreto` | Contraseña de PostgreSQL (en AWS inyectar desde Secrets Manager / SSM). |
+| `SPRING_DATA_REDIS_HOST` | `localhost` | Host de Redis / ElastiCache. |
+| `SPRING_DATA_REDIS_PORT` | `6379` | Puerto de Redis. |
+| `AWS_REGION` | `us-east-1` | Región AWS para S3 y SQS. |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | *(vacío; `test` en perfil `local`)* | En AWS deben dejarse vacías: `AwsConfig` utiliza automáticamente `DefaultCredentialsProvider` (IAM Task Role de ECS/EKS). |
+| `AWS_ENDPOINT_URL` | *(solo perfil `local`: `http://localhost:4566`)* | Override de endpoint para LocalStack. |
+| `AWS_S3_PATH_STYLE` | `false` (`true` en `local`) | Habilita path-style access para LocalStack. |
+| `S3_IMPORTS_BUCKET` | `reading-wrapped-imports` | Bucket S3 para CSVs. |
+| `S3_ASSETS_BUCKET` | `reading-wrapped-assets` | Bucket S3 para portadas subidas por la comunidad. |
+| `S3_PRESIGNED_ENDPOINT` | *(vacío; `http://localhost:4566` en `local`)* | Endpoint público usado al firmar Presigned URLs. |
+| `CDN_BASE_URL` | `https://reading-wrapped-assets.s3.amazonaws.com` | URL base pública (CloudFront / S3) para portadas. |
+| `SQS_MAIN_QUEUE` / `SQS_DLQ_QUEUE` | `reading-imports-queue` / `reading-imports-dlq` | Nombres de la cola principal y DLQ. |
+| `OPENLIBRARY_BASE_URL` | `https://openlibrary.org` | URL base de la API de OpenLibrary (o WireMock en QA). |
+| `ENRICHMENT_RETRY_DELAY_MS` / `ENRICHMENT_RETRY_BATCH_SIZE` | `60000` / `25` | Frecuencia y tamaño de lote de `BookEnrichmentRetryWorker`. |
+| `PUBLIC_SHARE_BASE_URL` | `http://localhost:5173` | URL base del frontend para enlaces compartidos (`/share/{token}`). |
+| `JWT_SECRET` | `reading-wrapped-default-hmac-sha256-secret-key-2026` | Clave HMAC-SHA256 propia para firmar/verificar sesiones y JWTs en `UserContextResolver`. **Obligatorio rotar e inyectar desde Secrets Manager / SSM en producción.** |
+| `GUEST_JWT_TTL_SECONDS` | `2592000` (30 días) | TTL de los JWT emitidos por `/api/v1/auth/guest-session`. |
+| `API_ENABLED` / `WORKER_ENABLED` | `true` / `true` | Feature toggles de rol del contenedor. |
+
+---
+
+## 6. Ejecución, Tests y Docker
+
+### Ejecutar en local (con PostgreSQL, Redis y LocalStack corriendo)
+```bash
+mvn spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+### Ejecutar suite de tests
+```bash
+mvn test
+```
+Actualmente cubre:
+* `CoreDomainTests`: limpieza/conversión ISBN y `SYNTH-*`, máquina de estados `ImportJobStatus` y `BookEnrichmentStatus`, parsers Goodreads/StoryGraph, reglas de arquetipos, resolución y emisión de sesiones firmadas/JWT, contrato JSON de `ImportJobDto`, worker de re-enriquecimiento, extracción de sinopsis de OpenLibrary, ownership de jobs y diferimiento `afterCommit`.
+* `ResilienceAndWebContractTests`: orden de aspectos Resilience4j (`CircuitBreaker` + `Retry` + `RateLimiter` ante `503`/`429`/`404`) y respuestas RFC 7807 en `ImportController` + `GlobalExceptionHandler`.
+
+### Build y ejecución con Docker (Multi-stage JRE 21)
+```bash
+docker build -t reading-wrapped-backend .
+
+# Ejecutar como API
+docker run -p 8080:8080 -e SPRING_PROFILES_ACTIVE=api reading-wrapped-backend
+
+# Ejecutar como Worker
+docker run -p 8081:8080 -e SPRING_PROFILES_ACTIVE=worker reading-wrapped-backend
+```
+
+---
+
+## 7. Pendientes Conocidos (Roadmap Técnico)
+
+* **Infraestructura AWS (Sección 8.2):** aprovisionamiento Terraform (VPC, ALB, ECS/EKS `api` y `worker`, RDS PostgreSQL 16, ElastiCache Redis 7, S3 + CloudFront, SQS + DLQ, IAM Roles y Secrets Manager).
+* **Seguridad para producción:** modo estricto que rechace `X-User-Id` sin firma y secreto por defecto, protección de `POST /api/v1/catalog/books/cover-upload-url`, CORS parametrizable, restricción de detalles de Actuator y soporte opcional OAuth2 (Cognito/Google).
+* **Operación SQS / Jobs:** limpieza de jobs `PENDING` abandonados y ajuste del `visibilityTimeout` para CSVs grandes.
+* **Tests de integración:** incorporar pruebas con Testcontainers (PostgreSQL + Redis reales) para validar Flyway + Hibernate `ddl-auto: validate`, upserts SQL y flujo completo de `ImportWorkerListener`.

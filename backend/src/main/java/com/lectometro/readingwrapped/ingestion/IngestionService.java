@@ -1,8 +1,12 @@
 package com.lectometro.readingwrapped.ingestion;
 
+import com.lectometro.readingwrapped.shared.RedisLockSupport;
 import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -15,6 +19,7 @@ import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignReques
 @Service
 public class IngestionService {
 
+    private static final Logger log = LoggerFactory.getLogger(IngestionService.class);
     private static final Duration LOCK_TTL = Duration.ofMinutes(10);
 
     private final ImportJobRepository importJobRepository;
@@ -75,13 +80,35 @@ public class IngestionService {
         }
 
         String s3Key = buildS3Key(userId, newJobId);
-        importJobRepository.createJob(newJobId, userId, fileSha256.toLowerCase(), s3Key);
-        String uploadUrl = createPresignedPutUrl(s3Key, fileSizeBytes);
+        boolean jobCreated = false;
+        try {
+            importJobRepository.createJob(newJobId, userId, fileSha256.toLowerCase(), s3Key);
+            jobCreated = true;
+            String uploadUrl = createPresignedPutUrl(s3Key, fileSizeBytes);
 
-        return new PresignedUrlResult(
-                false,
-                new PresignedUrlResponse(newJobId, uploadUrl, s3Key, 300, "PENDING")
-        );
+            return new PresignedUrlResult(
+                    false,
+                    new PresignedUrlResponse(newJobId, uploadUrl, s3Key, 300, "PENDING")
+            );
+        } catch (RuntimeException ex) {
+            RedisLockSupport.releaseIfOwner(redisTemplate, lockKey, newJobId.toString());
+            if (jobCreated) {
+                try {
+                    importJobRepository.finalizeJob(
+                            newJobId,
+                            ImportJobStatus.PENDING,
+                            ImportJobStatus.FAILED,
+                            0,
+                            0,
+                            0,
+                            List.of(new ImportJobDto.RowErrorDetail(0, s3Key, "Error generando Presigned URL de S3"))
+                    );
+                } catch (Exception finalizeEx) {
+                    log.warn("No se pudo marcar como FAILED el job huérfano {}: {}", newJobId, finalizeEx.getMessage());
+                }
+            }
+            throw ex;
+        }
     }
 
     public ImportJobDto getJobStatus(UUID jobId, UUID requestingUserId) {
@@ -96,6 +123,17 @@ public class IngestionService {
     public void releaseUploadLock(UUID userId, String fileSha256) {
         if (userId != null && StringUtils.hasText(fileSha256)) {
             redisTemplate.delete(buildUploadLockKey(userId, fileSha256));
+        }
+    }
+
+    public void releaseUploadLock(UUID userId, String fileSha256, UUID ownerJobId) {
+        if (userId != null && StringUtils.hasText(fileSha256)) {
+            if (ownerJobId != null) {
+                RedisLockSupport.releaseIfOwner(
+                        redisTemplate, buildUploadLockKey(userId, fileSha256), ownerJobId.toString());
+            } else {
+                releaseUploadLock(userId, fileSha256);
+            }
         }
     }
 

@@ -5,8 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lectometro.readingwrapped.analytics.AnalyticsService;
 import com.lectometro.readingwrapped.catalog.BookDto;
 import com.lectometro.readingwrapped.catalog.CatalogService;
+import com.lectometro.readingwrapped.shared.RedisLockSupport;
 import io.awspring.cloud.sqs.annotation.SqsListener;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.PushbackInputStream;
 import java.io.Reader;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -178,7 +182,8 @@ public class ImportWorkerListener {
             releaseUploadLockInFinally = true;
 
             try (s3Stream;
-                 Reader reader = new InputStreamReader(s3Stream, StandardCharsets.UTF_8);
+                 InputStream cleanStream = stripUtf8Bom(s3Stream);
+                 Reader reader = new InputStreamReader(cleanStream, StandardCharsets.UTF_8);
                  CSVParser csvParser = CSVFormat.DEFAULT.builder()
                          .setHeader()
                          .setSkipHeaderRecord(true)
@@ -257,8 +262,25 @@ public class ImportWorkerListener {
             }
 
             // 4. Pre-cálculo CQRS del Wrapped anual para todos los años con lecturas efectivamente procesadas
-            for (Integer year : affectedYears) {
-                analyticsService.recalculateAndCacheWrapped(userId, year);
+            try {
+                for (Integer year : affectedYears) {
+                    analyticsService.recalculateAndCacheWrapped(userId, year);
+                }
+            } catch (Exception analyticsEx) {
+                log.error("Fallo recalculando/guardando Wrapped para job {}: {}", jobId, analyticsEx.getMessage(), analyticsEx);
+                List<ImportJobDto.RowErrorDetail> finalErrors = new ArrayList<>(rowErrors);
+                finalErrors.add(new ImportJobDto.RowErrorDetail(
+                        0, s3Key, "Error guardando snapshot anual de Wrapped: " + analyticsEx.getMessage()));
+                importJobRepository.finalizeJob(
+                        jobId,
+                        ImportJobStatus.PROCESSING,
+                        ImportJobStatus.FAILED,
+                        totalRows,
+                        processedRows,
+                        failedRows,
+                        finalErrors
+                );
+                return;
             }
 
             ImportJobStatus finalStatus = ImportJobStatus.resolveFinalStatus(processedRows, failedRows);
@@ -276,10 +298,37 @@ public class ImportWorkerListener {
 
         } finally {
             if (releaseUploadLockInFinally) {
-                ingestionService.releaseUploadLock(userId, job.fileSha256());
+                ingestionService.releaseUploadLock(userId, job.fileSha256(), jobId);
             }
-            redisTemplate.delete(workerExecLockKey);
+            RedisLockSupport.releaseIfOwner(redisTemplate, workerExecLockKey, jobId.toString());
         }
+    }
+
+    /**
+     * Remueve el BOM UTF-8 (0xEF 0xBB 0xBF) en streaming sin cargar el archivo en memoria.
+     * Evita que encabezados como "\uFEFFBook Id" o "\uFEFFTitle" rompan el mapeo de columnas CSV.
+     */
+    public static InputStream stripUtf8Bom(InputStream input) throws IOException {
+        PushbackInputStream pushback = new PushbackInputStream(input, 3);
+        byte[] bom = new byte[3];
+        int read = 0;
+        while (read < 3) {
+            int n = pushback.read(bom, read, 3 - read);
+            if (n == -1) {
+                break;
+            }
+            read += n;
+        }
+        if (read == 3
+                && (bom[0] & 0xFF) == 0xEF
+                && (bom[1] & 0xFF) == 0xBB
+                && (bom[2] & 0xFF) == 0xBF) {
+            return pushback;
+        }
+        if (read > 0) {
+            pushback.unread(bom, 0, read);
+        }
+        return pushback;
     }
 
     public CsvFormatParser selectParserStrategy(Set<String> headers) {

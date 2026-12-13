@@ -121,27 +121,30 @@ public class AnalyticsService {
 
         WrappedPayload payload = computeMetricsPayload(userId, year, shareToken, rows);
 
+        String payloadJson;
         try {
-            String payloadJson = objectMapper.writeValueAsString(payload);
-            jdbcTemplate.update(
-                    """
-                    INSERT INTO wrapped_snapshots (id, user_id, year, share_token, metrics_payload, updated_at)
-                    VALUES (?, ?, ?, ?, ?::jsonb, CURRENT_TIMESTAMP)
-                    ON CONFLICT (user_id, year) DO UPDATE SET
-                        metrics_payload = EXCLUDED.metrics_payload,
-                        updated_at = CURRENT_TIMESTAMP
-                    """,
-                    UUID.randomUUID(),
-                    userId,
-                    year,
-                    shareToken,
-                    payloadJson
-            );
-
-            cacheSnapshotInRedis(userId, year, shareToken, payloadJson);
+            payloadJson = objectMapper.writeValueAsString(payload);
         } catch (Exception e) {
-            log.error("Error serializando o guardando wrapped_snapshots para user={} year={}", userId, year, e);
+            log.error("Error serializando wrapped_snapshots para user={} year={}", userId, year, e);
+            throw new IllegalStateException("No se pudo serializar el snapshot del Wrapped", e);
         }
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO wrapped_snapshots (id, user_id, year, share_token, metrics_payload, updated_at)
+                VALUES (?, ?, ?, ?, ?::jsonb, CURRENT_TIMESTAMP)
+                ON CONFLICT (user_id, year) DO UPDATE SET
+                    metrics_payload = EXCLUDED.metrics_payload,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                UUID.randomUUID(),
+                userId,
+                year,
+                shareToken,
+                payloadJson
+        );
+
+        cacheSnapshotInRedis(userId, year, shareToken, payloadJson);
 
         return payload;
     }

@@ -1,6 +1,8 @@
 package com.lectometro.readingwrapped.catalog;
 
+import com.lectometro.readingwrapped.shared.RedisLockSupport;
 import java.time.Duration;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -37,15 +39,16 @@ public class BookEnrichmentRetryWorker {
 
     @Scheduled(fixedDelayString = "${app.catalog.enrichment-retry.fixed-delay-ms:60000}")
     public void runEnrichmentRetryCycle() {
+        String lockOwnerToken = UUID.randomUUID().toString();
         Boolean acquired = false;
         try {
-            acquired = redisTemplate.opsForValue().setIfAbsent(RETRY_JOB_LOCK_KEY, "locked", LOCK_TTL);
+            acquired = redisTemplate.opsForValue().setIfAbsent(RETRY_JOB_LOCK_KEY, lockOwnerToken, LOCK_TTL);
         } catch (Exception e) {
             log.warn("No se pudo adquirir lock en Redis para BookEnrichmentRetryWorker: {}", e.getMessage());
             return;
         }
 
-        if (Boolean.FALSE.equals(acquired)) {
+        if (!Boolean.TRUE.equals(acquired)) {
             return;
         }
 
@@ -54,10 +57,7 @@ public class BookEnrichmentRetryWorker {
         } catch (Exception e) {
             log.warn("Error durante el ciclo de re-enriquecimiento de libros: {}", e.getMessage());
         } finally {
-            try {
-                redisTemplate.delete(RETRY_JOB_LOCK_KEY);
-            } catch (Exception ignored) {
-            }
+            RedisLockSupport.releaseIfOwner(redisTemplate, RETRY_JOB_LOCK_KEY, lockOwnerToken);
         }
     }
 }

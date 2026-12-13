@@ -4,8 +4,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lectometro.readingwrapped.analytics.AnalyticsService;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,6 +89,7 @@ public class CatalogService {
 
         // 2. Consulta tabla books en PostgreSQL
         Optional<BookDto> existingInDb = bookRepository.findByIsbn13(isbn13);
+        boolean wasPendingRetry = existingInDb.isPresent() && existingInDb.get().needsEnrichment();
         if (existingInDb.isPresent()) {
             BookDto found = existingInDb.get();
             // Si el libro ya está enriquecido o es NOT_APPLICABLE (needsEnrichment == false), lo devolvemos y cacheamos.
@@ -133,6 +137,9 @@ public class CatalogService {
         if (meta.enrichmentStatus() != BookEnrichmentStatus.PENDING_RETRY && !saved.needsEnrichment()) {
             cacheBookInRedis(cacheKey, saved);
         }
+        if (wasPendingRetry && meta.enrichmentStatus() == BookEnrichmentStatus.ENRICHED) {
+            refreshWrappedForEnrichedBooks(List.of(saved.id()));
+        }
         return saved;
     }
 
@@ -153,6 +160,7 @@ public class CatalogService {
         }
 
         int resolvedCount = 0;
+        List<UUID> newlyEnrichedBookIds = new ArrayList<>();
         for (BookDto pending : pendingBooks) {
             BookEnrichmentStatus currentStatus = BookEnrichmentStatus.fromBookState(
                     pending.isbn13(), pending.needsEnrichment(), pending.source());
@@ -185,8 +193,10 @@ public class CatalogService {
                 continue;
             }
 
-            // Si sigue en PENDING_RETRY por fallo temporal o Circuit Breaker abierto, no hacemos escritura innecesaria en DB
+            // Si sigue en PENDING_RETRY por fallo temporal o Circuit Breaker abierto, registramos el intento
+            // para mover el libro al final de la cola y evitar starvation sobre el resto.
             if (nextStatus == BookEnrichmentStatus.PENDING_RETRY) {
+                bookRepository.recordEnrichmentRetryAttempt(pending.id());
                 continue;
             }
 
@@ -205,7 +215,14 @@ public class CatalogService {
             );
 
             cacheBookInRedis(BOOK_CACHE_PREFIX + updated.isbn13(), updated);
+            if (nextStatus == BookEnrichmentStatus.ENRICHED) {
+                newlyEnrichedBookIds.add(updated.id());
+            }
             resolvedCount++;
+        }
+
+        if (!newlyEnrichedBookIds.isEmpty()) {
+            refreshWrappedForEnrichedBooks(newlyEnrichedBookIds);
         }
 
         if (resolvedCount > 0) {
@@ -213,6 +230,24 @@ public class CatalogService {
                     resolvedCount, pendingBooks.size());
         }
         return resolvedCount;
+    }
+
+    private void refreshWrappedForEnrichedBooks(List<UUID> enrichedBookIds) {
+        if (analyticsService == null || enrichedBookIds == null || enrichedBookIds.isEmpty()) {
+            return;
+        }
+        Set<BookJdbcRepository.UserYear> affectedUserYears = new LinkedHashSet<>();
+        for (UUID bookId : enrichedBookIds) {
+            try {
+                affectedUserYears.addAll(bookRepository.findAffectedUserYearsByBookId(bookId));
+            } catch (Exception e) {
+                log.warn("No se pudieron consultar lecturas afectadas para bookId={}: {}", bookId, e.getMessage());
+            }
+        }
+        for (BookJdbcRepository.UserYear target : affectedUserYears) {
+            analyticsService.invalidateUserWrappedCache(target.userId(), target.year());
+            analyticsService.recalculateAndCacheWrappedAsync(target.userId(), target.year());
+        }
     }
 
     public List<BookDto> searchBooks(String query) {

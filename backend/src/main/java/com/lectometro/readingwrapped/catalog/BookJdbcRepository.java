@@ -94,20 +94,54 @@ public class BookJdbcRepository {
                 .replace("_", "\\_");
     }
 
+    public record UserYear(UUID userId, int year) {}
+
     /**
      * Obtiene un lote de libros pendientes de enriquecimiento (PENDING_RETRY / needs_enrichment = TRUE)
-     * utilizando el índice parcial idx_books_needs_enrichment.
+     * priorizando los nunca intentados o los intentados hace más tiempo para evitar starvation.
      */
     public List<BookDto> findBooksNeedingEnrichment(int limit) {
         return jdbcTemplate.query(
                 """
                 SELECT * FROM books
                 WHERE needs_enrichment = TRUE
-                ORDER BY created_at ASC
+                ORDER BY last_enrichment_attempt_at ASC NULLS FIRST, created_at ASC
                 LIMIT ?
                 """,
                 BOOK_ROW_MAPPER,
                 limit
+        );
+    }
+
+    /**
+     * Registra un intento fallido de re-enriquecimiento para desplazar el libro al final de la cola
+     * y evitar que libros persistentemente fallidos bloqueen a los demás.
+     */
+    public void recordEnrichmentRetryAttempt(UUID bookId) {
+        jdbcTemplate.update(
+                """
+                UPDATE books
+                SET enrichment_retry_count = enrichment_retry_count + 1,
+                    last_enrichment_attempt_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND needs_enrichment = TRUE
+                """,
+                bookId
+        );
+    }
+
+    /**
+     * Devuelve los pares (user_id, year) que poseen lecturas del libro indicado,
+     * para invalidar y recalcular sus Wrapped tras completar el enriquecimiento.
+     */
+    public List<UserYear> findAffectedUserYearsByBookId(UUID bookId) {
+        return jdbcTemplate.query(
+                """
+                SELECT DISTINCT user_id, EXTRACT(YEAR FROM date_read)::INT AS read_year
+                FROM user_reads
+                WHERE book_id = ?
+                """,
+                (rs, rowNum) -> new UserYear(rs.getObject("user_id", UUID.class), rs.getInt("read_year")),
+                bookId
         );
     }
 
@@ -161,6 +195,10 @@ public class BookJdbcRepository {
                     needs_enrichment = CASE
                         WHEN books.needs_enrichment = FALSE THEN FALSE
                         ELSE EXCLUDED.needs_enrichment
+                    END,
+                    last_enrichment_attempt_at = CASE
+                        WHEN books.needs_enrichment = TRUE AND EXCLUDED.needs_enrichment = FALSE THEN CURRENT_TIMESTAMP
+                        ELSE books.last_enrichment_attempt_at
                     END,
                     source = CASE
                         WHEN books.source = 'COMMUNITY' THEN 'COMMUNITY'
