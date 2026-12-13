@@ -5,6 +5,8 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.apache.commons.csv.CSVRecord;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
@@ -12,9 +14,13 @@ import org.springframework.util.StringUtils;
 @Component
 public class StoryGraphCsvParser implements CsvFormatParser {
 
+    private static final Pattern DATE_TOKEN_PATTERN = Pattern.compile("(\\d{4}[-/]\\d{1,2}[-/]\\d{1,2})");
+
     private static final List<DateTimeFormatter> DATE_FORMATTERS = List.of(
             DateTimeFormatter.ofPattern("yyyy-MM-dd"),
-            DateTimeFormatter.ofPattern("yyyy/MM/dd")
+            DateTimeFormatter.ofPattern("yyyy/MM/dd"),
+            DateTimeFormatter.ofPattern("yyyy-M-d"),
+            DateTimeFormatter.ofPattern("yyyy/M/d")
     );
 
     @Override
@@ -25,7 +31,7 @@ public class StoryGraphCsvParser implements CsvFormatParser {
     @Override
     public ParsedBookRow parseRecord(int rowNumber, CSVRecord record) throws CsvRowParseException {
         String status = getSafe(record, "Read Status");
-        if (StringUtils.hasText(status) && !"read".equalsIgnoreCase(status.trim())) {
+        if (!"read".equalsIgnoreCase(status.trim())) {
             return ParsedBookRow.skipped(rowNumber);
         }
 
@@ -43,12 +49,11 @@ public class StoryGraphCsvParser implements CsvFormatParser {
             return ParsedBookRow.skipped(rowNumber);
         }
 
-        // Si Dates Read trae un rango "2026/01/02-2026/01/15", tomamos la fecha final
-        String datePart = rawDate.contains("-") && rawDate.length() > 12
-                ? rawDate.substring(rawDate.lastIndexOf('-') + 1).trim()
-                : rawDate.trim();
+        // Extrae la última fecha en formatos simples, rangos ("2026/01/02-2026/01/15", "2026-01-02 - 2026-01-15")
+        // o relecturas separadas por coma ("2025/01/01-2025/01/10, 2026/05/01-2026/05/12")
+        String datePart = extractLastDateToken(rawDate.trim());
 
-        LocalDate dateRead = parseDate(datePart);
+        LocalDate dateRead = datePart != null ? parseDate(datePart) : null;
         if (dateRead == null) {
             throw new CsvRowParseException(
                     rowNumber,
@@ -81,6 +86,15 @@ public class StoryGraphCsvParser implements CsvFormatParser {
                 dateRead,
                 rating
         );
+    }
+
+    private String extractLastDateToken(String raw) {
+        Matcher matcher = DATE_TOKEN_PATTERN.matcher(raw);
+        String lastMatch = null;
+        while (matcher.find()) {
+            lastMatch = matcher.group(1);
+        }
+        return lastMatch;
     }
 
     private LocalDate parseDate(String raw) {

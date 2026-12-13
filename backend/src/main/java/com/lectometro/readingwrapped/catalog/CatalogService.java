@@ -14,6 +14,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.StringUtils;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
@@ -239,13 +241,18 @@ public class CatalogService {
         String resolvedBookId = StringUtils.hasText(bookId)
                 ? bookId.trim().replaceAll("[^a-zA-Z0-9_-]", "")
                 : UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        // Sección 3.5.2 de BACKEND_SPEC.md: covers/{bookId}.webp
-        String coverKey = "covers/" + resolvedBookId + ".webp";
+        String extension = switch (contentType) {
+            case "image/jpeg" -> ".jpg";
+            case "image/png" -> ".png";
+            default -> ".webp";
+        };
+        String coverKey = "covers/" + resolvedBookId + extension;
 
         PutObjectRequest objectRequest = PutObjectRequest.builder()
                 .bucket(assetsBucket)
                 .key(coverKey)
                 .contentType(contentType)
+                .contentLength(fileSizeBytes)
                 .build();
 
         PutObjectPresignRequest presignRequest = PutObjectPresignRequest.builder()
@@ -303,8 +310,21 @@ public class CatalogService {
                     saved.pageCount()
             );
 
-            analyticsService.invalidateUserWrappedCache(userId, dateRead.getYear());
-            analyticsService.recalculateAndCacheWrappedAsync(userId, dateRead.getYear());
+            int targetYear = dateRead.getYear();
+            Runnable triggerWrappedRefresh = () -> {
+                analyticsService.invalidateUserWrappedCache(userId, targetYear);
+                analyticsService.recalculateAndCacheWrappedAsync(userId, targetYear);
+            };
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        triggerWrappedRefresh.run();
+                    }
+                });
+            } else {
+                triggerWrappedRefresh.run();
+            }
         }
 
         return saved;

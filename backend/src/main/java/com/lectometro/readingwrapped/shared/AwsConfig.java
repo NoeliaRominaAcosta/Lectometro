@@ -18,21 +18,24 @@ public class AwsConfig {
     @Value("${spring.cloud.aws.region.static:us-east-1}")
     private String region;
 
-    @Value("${spring.cloud.aws.credentials.access-key:test}")
+    @Value("${spring.cloud.aws.credentials.access-key:}")
     private String accessKey;
 
-    @Value("${spring.cloud.aws.credentials.secret-key:test}")
+    @Value("${spring.cloud.aws.credentials.secret-key:}")
     private String secretKey;
 
-    @Value("${app.aws.s3.presigned-endpoint:http://localhost:4566}")
+    @Value("${app.aws.s3.presigned-endpoint:}")
     private String presignedEndpoint;
+
+    @Value("${spring.cloud.aws.s3.path-style-access-enabled:false}")
+    private boolean pathStyleAccessEnabled;
 
     @Bean
     public S3Presigner s3Presigner() {
         S3Presigner.Builder builder = S3Presigner.builder()
                 .region(Region.of(region))
                 .serviceConfiguration(S3Configuration.builder()
-                        .pathStyleAccessEnabled(true)
+                        .pathStyleAccessEnabled(pathStyleAccessEnabled)
                         .build());
 
         if (StringUtils.hasText(accessKey) && StringUtils.hasText(secretKey)) {

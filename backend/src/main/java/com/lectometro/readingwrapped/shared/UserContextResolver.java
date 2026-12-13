@@ -99,7 +99,7 @@ public class UserContextResolver {
         if (!MessageDigest.isEqual(
                 expectedSig.getBytes(StandardCharsets.UTF_8),
                 signatureB64.getBytes(StandardCharsets.UTF_8))) {
-            throw new IllegalArgumentException("Firma JWT inválida");
+            throw new UnauthorizedException("Firma JWT inválida");
         }
 
         try {
@@ -109,7 +109,7 @@ public class UserContextResolver {
             if (payload.hasNonNull("exp")) {
                 long exp = payload.get("exp").asLong();
                 if (Instant.now().getEpochSecond() > exp) {
-                    throw new IllegalArgumentException("El token JWT ha expirado");
+                    throw new UnauthorizedException("El token JWT ha expirado");
                 }
             }
 
@@ -118,13 +118,13 @@ public class UserContextResolver {
                 subject = payload.path("user_id").asText("");
             }
             if (!StringUtils.hasText(subject)) {
-                throw new IllegalArgumentException("El token JWT no contiene el claim 'sub'");
+                throw new UnauthorizedException("El token JWT no contiene el claim 'sub'");
             }
             return parseOrHashToUuid(subject);
-        } catch (IllegalArgumentException e) {
+        } catch (UnauthorizedException e) {
             throw e;
         } catch (Exception e) {
-            throw new IllegalArgumentException("Payload JWT malformado", e);
+            throw new UnauthorizedException("Payload JWT malformado", e);
         }
     }
 
@@ -133,9 +133,13 @@ public class UserContextResolver {
         if (!MessageDigest.isEqual(
                 expectedSig.getBytes(StandardCharsets.UTF_8),
                 signatureB64.getBytes(StandardCharsets.UTF_8))) {
-            throw new IllegalArgumentException("Firma de sesión anónima inválida");
+            throw new UnauthorizedException("Firma de sesión anónima inválida");
         }
-        return UUID.fromString(uuidPart);
+        try {
+            return UUID.fromString(uuidPart);
+        } catch (IllegalArgumentException e) {
+            throw new UnauthorizedException("UUID de sesión anónima malformado", e);
+        }
     }
 
     private static String computeHmacBase64Url(String data, String secret) {

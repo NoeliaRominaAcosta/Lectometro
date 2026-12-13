@@ -65,16 +65,18 @@ public class IngestionService {
                     ? UUID.fromString(existingJobIdStr)
                     : newJobId;
             String existingS3Key = buildS3Key(userId, existingJobId);
-            String presignedUrl = createPresignedPutUrl(existingS3Key);
+            String actualStatus = importJobRepository.findById(existingJobId)
+                    .map(job -> job.status().name())
+                    .orElse(ImportJobStatus.PENDING.name());
             return new PresignedUrlResult(
                     true,
-                    new PresignedUrlResponse(existingJobId, presignedUrl, existingS3Key, 300, "PENDING")
+                    new PresignedUrlResponse(existingJobId, null, existingS3Key, 0, actualStatus)
             );
         }
 
         String s3Key = buildS3Key(userId, newJobId);
         importJobRepository.createJob(newJobId, userId, fileSha256.toLowerCase(), s3Key);
-        String uploadUrl = createPresignedPutUrl(s3Key);
+        String uploadUrl = createPresignedPutUrl(s3Key, fileSizeBytes);
 
         return new PresignedUrlResult(
                 false,
@@ -82,9 +84,13 @@ public class IngestionService {
         );
     }
 
-    public ImportJobDto getJobStatus(UUID jobId) {
-        return importJobRepository.findById(jobId)
+    public ImportJobDto getJobStatus(UUID jobId, UUID requestingUserId) {
+        ImportJobDto job = importJobRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Import job no encontrado: " + jobId));
+        if (requestingUserId != null && !requestingUserId.equals(job.userId())) {
+            throw new ResourceNotFoundException("Import job no encontrado: " + jobId);
+        }
+        return job;
     }
 
     public void releaseUploadLock(UUID userId, String fileSha256) {
@@ -102,11 +108,12 @@ public class IngestionService {
         return "uploads/" + userId + "/" + jobId + ".csv";
     }
 
-    private String createPresignedPutUrl(String s3Key) {
+    private String createPresignedPutUrl(String s3Key, long fileSizeBytes) {
         PutObjectRequest putObjectRequest = PutObjectRequest.builder()
                 .bucket(importsBucket)
                 .key(s3Key)
                 .contentType("text/csv")
+                .contentLength(fileSizeBytes)
                 .build();
 
         PutObjectPresignRequest presignRequest = PutObjectPresignRequest.builder()

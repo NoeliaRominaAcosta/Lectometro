@@ -14,22 +14,33 @@ import com.lectometro.readingwrapped.catalog.OpenLibraryClient;
 import com.lectometro.readingwrapped.ingestion.CsvRowParseException;
 import com.lectometro.readingwrapped.ingestion.GoodreadsCsvParser;
 import com.lectometro.readingwrapped.ingestion.ImportJobDto;
+import com.lectometro.readingwrapped.ingestion.ImportJobRepository;
 import com.lectometro.readingwrapped.ingestion.ImportJobStatus;
+import com.lectometro.readingwrapped.ingestion.ImportWorkerListener;
+import com.lectometro.readingwrapped.ingestion.IngestionService;
 import com.lectometro.readingwrapped.ingestion.ParsedBookRow;
 import com.lectometro.readingwrapped.ingestion.StoryGraphCsvParser;
+import com.lectometro.readingwrapped.ingestion.UnsupportedCsvFormatException;
 import com.lectometro.readingwrapped.shared.AuthController;
+import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
+import com.lectometro.readingwrapped.shared.UnauthorizedException;
 import com.lectometro.readingwrapped.shared.UserContextResolver;
 import java.io.StringReader;
 import java.lang.reflect.Method;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -187,9 +198,12 @@ class CoreDomainTests {
         UUID resolvedFromJwt = UserContextResolver.resolveUserId(null, "Bearer " + jwt, secret);
         assertEquals(expectedUser, resolvedFromJwt);
 
-        // 2. JWT adulterado debe fallar
-        assertThrows(IllegalArgumentException.class,
+        // 2. JWT adulterado o expirado debe fallar con UnauthorizedException (401)
+        assertThrows(UnauthorizedException.class,
                 () -> UserContextResolver.resolveUserId(null, "Bearer " + jwt + "tampered", secret));
+        String expiredJwt = UserContextResolver.createSignedJwt(expectedUser, -10, secret);
+        assertThrows(UnauthorizedException.class,
+                () -> UserContextResolver.resolveUserId(null, "Bearer " + expiredJwt, secret));
 
         // 3. Guest UUID firmado válido
         String signedGuest = UserContextResolver.createSignedGuestSession(expectedUser, secret);
@@ -435,5 +449,157 @@ class CoreDomainTests {
         // 2. Si el cliente ya tenía un UUID o sesión firmada válida, conserva el mismo userId al renovar
         AuthController.GuestSessionResponse renewed = authController.createGuestSession(session1.signedGuestId(), null);
         assertEquals(session1.userId(), renewed.userId());
+    }
+
+    @Test
+    void testCsvParsersSkipBlankShelfAndSupportStoryGraphIsoRanges() throws Exception {
+        GoodreadsCsvParser goodreadsParser = new GoodreadsCsvParser();
+        String grCsv = """
+                Book Id,Title,Author,ISBN,ISBN13,My Rating,Number of Pages,Original Publication Year,Date Read,Date Added,Exclusive Shelf
+                201,Sin Estanteria,Autor A,="",="9780441172719",4,300,2020,2026/04/10,2026/04/01,
+                """;
+        try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).build()
+                .parse(new StringReader(grCsv))) {
+            ParsedBookRow row = goodreadsParser.parseRecord(1, parser.getRecords().getFirst());
+            assertFalse(row.shouldProcess(), "Fila sin Exclusive Shelf='read' debe ser omitida");
+        }
+
+        StoryGraphCsvParser storyGraphParser = new StoryGraphCsvParser();
+        String sgCsv = """
+                Title,Authors,ISBN/UID,Number of Pages,Read Status,Last Date Read,Dates Read,Star Rating
+                Libro Rango ISO,Autor B,9780441172719,400,read,,2026-01-02 - 2026-01-15,4.0
+                Libro Relectura,Autor C,9788466657662,500,read,,"2025/01/01-2025/01/10, 2026/05/01-2026/05/12",5.0
+                Libro Sin Estado,Autor D,9788420651361,100,,,2026-02-01,3.0
+                Libro Fecha Mala,Autor E,9788420651362,100,read,,2026-01-02 - 2026/99/99,3.0
+                """;
+        try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).build()
+                .parse(new StringReader(sgCsv))) {
+            var records = parser.getRecords();
+            ParsedBookRow isoRange = storyGraphParser.parseRecord(1, records.get(0));
+            assertTrue(isoRange.shouldProcess());
+            assertEquals(LocalDate.of(2026, 1, 15), isoRange.dateRead());
+
+            ParsedBookRow reread = storyGraphParser.parseRecord(2, records.get(1));
+            assertTrue(reread.shouldProcess());
+            assertEquals(LocalDate.of(2026, 5, 12), reread.dateRead());
+
+            ParsedBookRow blankStatus = storyGraphParser.parseRecord(3, records.get(2));
+            assertFalse(blankStatus.shouldProcess(), "Fila sin Read Status='read' debe ser omitida");
+
+            assertThrows(CsvRowParseException.class, () -> storyGraphParser.parseRecord(4, records.get(3)));
+        }
+    }
+
+    @Test
+    void testWorkerRejectsUnsupportedCsvHeaders() {
+        ImportWorkerListener listener = new ImportWorkerListener(
+                new ObjectMapper(),
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                List.of(new GoodreadsCsvParser(), new StoryGraphCsvParser())
+        );
+
+        assertThrows(
+                UnsupportedCsvFormatException.class,
+                () -> listener.selectParserStrategy(Set.of("col_a", "col_b", "col_c"))
+        );
+    }
+
+    @Test
+    void testJobStatusEnforcesUserOwnership() {
+        UUID ownerId = UUID.randomUUID();
+        UUID otherUserId = UUID.randomUUID();
+        UUID jobId = UUID.randomUUID();
+        ImportJobDto storedJob = new ImportJobDto(
+                jobId, ownerId, "a".repeat(64), "uploads/" + ownerId + "/" + jobId + ".csv",
+                ImportJobStatus.PROCESSING, 100, 50, 0, 50, List.of(), Instant.now(), null);
+
+        ImportJobRepository repo = new ImportJobRepository(null, new ObjectMapper()) {
+            @Override
+            public Optional<ImportJobDto> findById(UUID id) {
+                return jobId.equals(id) ? Optional.of(storedJob) : Optional.empty();
+            }
+        };
+
+        IngestionService service = new IngestionService(repo, null, null);
+        assertEquals(jobId, service.getJobStatus(jobId, ownerId).jobId());
+        assertThrows(ResourceNotFoundException.class, () -> service.getJobStatus(jobId, otherUserId));
+    }
+
+    @Test
+    void testCreateCommunityBookDefersWrappedRecalculationUntilAfterCommit() {
+        UUID userId = UUID.randomUUID();
+        AtomicBoolean invalidated = new AtomicBoolean(false);
+        AtomicBoolean recalculated = new AtomicBoolean(false);
+
+        BookJdbcRepository bookRepo = new BookJdbcRepository(null) {
+            @Override
+            public BookDto upsertBook(
+                    String isbn13, String title, String author, String description, Integer pageCount,
+                    List<String> genres, String coverUrl, Integer publishYear,
+                    boolean needsEnrichment, String source, UUID createdByUserId) {
+                return new BookDto(
+                        UUID.randomUUID(), isbn13, title, author, description, pageCount,
+                        genres, coverUrl, publishYear, needsEnrichment, source, createdByUserId, Instant.now());
+            }
+        };
+
+        org.springframework.jdbc.core.JdbcTemplate jdbc = new org.springframework.jdbc.core.JdbcTemplate() {
+            @Override
+            public int update(String sql, Object... args) {
+                return 1;
+            }
+        };
+
+        AnalyticsService analyticsService = new AnalyticsService(null, null, new ObjectMapper()) {
+            @Override
+            public void invalidateUserWrappedCache(UUID uid, int year) {
+                invalidated.set(true);
+            }
+
+            @Override
+            public void recalculateAndCacheWrappedAsync(UUID uid, int year) {
+                recalculated.set(true);
+            }
+        };
+
+        CatalogService catalogService = new CatalogService(
+                bookRepo, null, new StringRedisTemplate(), new ObjectMapper().findAndRegisterModules(),
+                null, jdbc, analyticsService);
+
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            var req = new com.lectometro.readingwrapped.catalog.CatalogController.CreateCommunityBookRequest(
+                    "9789878433127",
+                    "Nuestra parte de noche",
+                    "Mariana Enriquez",
+                    "Sinopsis",
+                    672,
+                    2019,
+                    List.of("Horror"),
+                    null,
+                    new com.lectometro.readingwrapped.catalog.CatalogController.MarkAsReadDto(
+                            true, LocalDate.of(2026, 8, 15), 5)
+            );
+            catalogService.createCommunityBook(userId, req);
+
+            // Antes del commit NO debe haberse disparado el hilo @Async
+            assertFalse(invalidated.get(), "No debe invalidar caché antes del commit");
+            assertFalse(recalculated.get(), "No debe disparar @Async antes del commit");
+
+            // Al completar el commit, se dispara la sincronización afterCommit
+            for (TransactionSynchronization sync : TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCommit();
+            }
+            assertTrue(invalidated.get(), "Debe invalidar caché tras el commit");
+            assertTrue(recalculated.get(), "Debe recalcular Wrapped tras el commit");
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 }

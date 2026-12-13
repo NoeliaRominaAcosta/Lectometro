@@ -30,6 +30,7 @@ import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
 @Component
 @ConditionalOnProperty(name = "app.worker.enabled", havingValue = "true", matchIfMissing = true)
@@ -126,12 +127,7 @@ public class ImportWorkerListener {
             return;
         }
 
-        // Guardas de transición: PENDING -> PROCESSING
-        if (!importJobRepository.transitionStatus(jobId, ImportJobStatus.PENDING, ImportJobStatus.PROCESSING)) {
-            log.info("El job {} ya no está en estado PENDING (actual: {}). Omitiendo.", jobId, job.status());
-            return;
-        }
-
+        boolean releaseUploadLockInFinally = false;
         int totalRows = 0;
         int processedRows = 0;
         int failedRows = 0;
@@ -139,13 +135,49 @@ public class ImportWorkerListener {
         Set<Integer> affectedYears = new HashSet<>();
 
         try {
+            if (job.status() != ImportJobStatus.PENDING) {
+                log.info("El job {} ya no está en estado PENDING (actual: {}). Omitiendo.", jobId, job.status());
+                return;
+            }
+
             GetObjectRequest getReq = GetObjectRequest.builder()
                     .bucket(bucket)
                     .key(s3Key)
                     .build();
 
-            // 3. Descarga por Streaming desde S3 (Prohibido readAllBytes() o readAllLines())
-            try (ResponseInputStream<GetObjectResponse> s3Stream = s3Client.getObject(getReq);
+            // Abrimos el stream S3 antes de pasar a PROCESSING: si hay un fallo transitorio de S3/red,
+            // el job sigue PENDING y SQS reintenta automáticamente hasta maxReceiveCount (DLQ).
+            ResponseInputStream<GetObjectResponse> s3Stream;
+            try {
+                s3Stream = s3Client.getObject(getReq);
+            } catch (NoSuchKeyException noSuchKey) {
+                log.error("Archivo S3 no encontrado para job {}: {}", jobId, s3Key);
+                importJobRepository.finalizeJob(
+                        jobId,
+                        ImportJobStatus.PENDING,
+                        ImportJobStatus.FAILED,
+                        0,
+                        0,
+                        0,
+                        List.of(new ImportJobDto.RowErrorDetail(0, s3Key, "Archivo CSV no encontrado en S3"))
+                );
+                releaseUploadLockInFinally = true;
+                return;
+            }
+
+            // Guardas de transición: PENDING -> PROCESSING
+            if (!importJobRepository.transitionStatus(jobId, ImportJobStatus.PENDING, ImportJobStatus.PROCESSING)) {
+                try {
+                    s3Stream.close();
+                } catch (Exception ignored) {
+                }
+                log.info("El job {} ya fue tomado por otro worker. Omitiendo.", jobId);
+                return;
+            }
+
+            releaseUploadLockInFinally = true;
+
+            try (s3Stream;
                  Reader reader = new InputStreamReader(s3Stream, StandardCharsets.UTF_8);
                  CSVParser csvParser = CSVFormat.DEFAULT.builder()
                          .setHeader()
@@ -210,42 +242,52 @@ public class ImportWorkerListener {
                         importJobRepository.updateProgress(jobId, totalRows, processedRows, failedRows);
                     }
                 }
+            } catch (Exception fatalEx) {
+                log.error("Fallo fatal procesando job {}: {}", jobId, fatalEx.getMessage(), fatalEx);
+                importJobRepository.finalizeJob(
+                        jobId,
+                        ImportJobStatus.PROCESSING,
+                        ImportJobStatus.FAILED,
+                        totalRows,
+                        processedRows,
+                        failedRows,
+                        List.of(new ImportJobDto.RowErrorDetail(0, s3Key, "Error fatal: " + fatalEx.getMessage()))
+                );
+                return;
             }
 
-            // 4. Pre-cálculo CQRS del Wrapped anual para todos los años con lecturas
-            if (affectedYears.isEmpty()) {
-                affectedYears.add(2026);
-            }
+            // 4. Pre-cálculo CQRS del Wrapped anual para todos los años con lecturas efectivamente procesadas
             for (Integer year : affectedYears) {
                 analyticsService.recalculateAndCacheWrapped(userId, year);
             }
 
             ImportJobStatus finalStatus = ImportJobStatus.resolveFinalStatus(processedRows, failedRows);
-            importJobRepository.finalizeJob(jobId, finalStatus, totalRows, processedRows, failedRows, rowErrors);
-            log.info("Job {} finalizado con estado {} (procesadas={}, fallidas={})",
-                    jobId, finalStatus, processedRows, failedRows);
-
-        } catch (Exception fatalEx) {
-            log.error("Fallo fatal procesando job {}: {}", jobId, fatalEx.getMessage(), fatalEx);
             importJobRepository.finalizeJob(
                     jobId,
-                    ImportJobStatus.FAILED,
+                    ImportJobStatus.PROCESSING,
+                    finalStatus,
                     totalRows,
                     processedRows,
                     failedRows,
-                    List.of(new ImportJobDto.RowErrorDetail(0, s3Key, "Error fatal: " + fatalEx.getMessage()))
+                    rowErrors
             );
+            log.info("Job {} finalizado con estado {} (procesadas={}, fallidas={})",
+                    jobId, finalStatus, processedRows, failedRows);
+
         } finally {
-            ingestionService.releaseUploadLock(userId, job.fileSha256());
+            if (releaseUploadLockInFinally) {
+                ingestionService.releaseUploadLock(userId, job.fileSha256());
+            }
             redisTemplate.delete(workerExecLockKey);
         }
     }
 
-    private CsvFormatParser selectParserStrategy(Set<String> headers) {
+    public CsvFormatParser selectParserStrategy(Set<String> headers) {
         return csvParsers.stream()
                 .filter(p -> p.supportsHeaders(headers))
                 .findFirst()
-                .orElseGet(() -> csvParsers.getFirst());
+                .orElseThrow(() -> new UnsupportedCsvFormatException(
+                        "Formato CSV no soportado. Cabeceras detectadas: " + headers));
     }
 
     private void upsertUserRead(UUID userId, UUID bookId, ParsedBookRow parsed) {

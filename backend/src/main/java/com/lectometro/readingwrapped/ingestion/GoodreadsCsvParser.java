@@ -26,7 +26,7 @@ public class GoodreadsCsvParser implements CsvFormatParser {
     @Override
     public ParsedBookRow parseRecord(int rowNumber, CSVRecord record) throws CsvRowParseException {
         String shelf = getSafe(record, "Exclusive Shelf");
-        if (StringUtils.hasText(shelf) && !"read".equalsIgnoreCase(shelf.trim())) {
+        if (!"read".equalsIgnoreCase(shelf.trim())) {
             return ParsedBookRow.skipped(rowNumber);
         }
 

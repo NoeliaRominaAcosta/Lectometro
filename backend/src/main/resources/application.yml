@@ -45,27 +45,23 @@ spring:
     aws:
       region:
         static: ${AWS_REGION:us-east-1}
-      credentials:
-        access-key: ${AWS_ACCESS_KEY_ID:test}
-        secret-key: ${AWS_SECRET_ACCESS_KEY:test}
-      endpoint: ${AWS_ENDPOINT_URL:http://localhost:4566}
       s3:
-        path-style-access-enabled: true
-      sqs:
-        endpoint: ${AWS_ENDPOINT_URL:http://localhost:4566}
+        path-style-access-enabled: ${AWS_S3_PATH_STYLE:false}
 
 app:
   aws:
     s3:
       imports-bucket: ${S3_IMPORTS_BUCKET:reading-wrapped-imports}
       assets-bucket: ${S3_ASSETS_BUCKET:reading-wrapped-assets}
-      presigned-endpoint: ${S3_PRESIGNED_ENDPOINT:http://localhost:4566}
-      public-cdn-base-url: ${CDN_BASE_URL:http://localhost:4566/reading-wrapped-assets}
+      presigned-endpoint: ${S3_PRESIGNED_ENDPOINT:}
+      public-cdn-base-url: ${CDN_BASE_URL:https://reading-wrapped-assets.s3.amazonaws.com}
     sqs:
       imports-queue: ${SQS_MAIN_QUEUE:reading-imports-queue}
       dlq-queue: ${SQS_DLQ_QUEUE:reading-imports-dlq}
   openlibrary:
-    base-url: ${OPENLIBRARY_BASE_URL:http://localhost:8089}
+    base-url: ${OPENLIBRARY_BASE_URL:https://openlibrary.org}
+    connect-timeout-ms: ${OPENLIBRARY_CONNECT_TIMEOUT_MS:5000}
+    read-timeout-ms: ${OPENLIBRARY_READ_TIMEOUT_MS:10000}
   catalog:
     enrichment-retry:
       fixed-delay-ms: ${ENRICHMENT_RETRY_DELAY_MS:60000}
@@ -81,27 +77,9 @@ app:
     enabled: ${WORKER_ENABLED:true}
 
 resilience4j:
-  ratelimiter:
-    instances:
-      openLibraryApi:
-        limitForPeriod: 50
-        limitRefreshPeriod: 1s
-        timeoutDuration: 3s
-  retry:
-    retryAspectOrder: 1
-    instances:
-      openLibraryApi:
-        maxAttempts: 2
-        waitDuration: 100ms
-        enableExponentialBackoff: true
-        exponentialBackoffMultiplier: 2
-        enableRandomizedWait: true
-        randomizedWaitFactor: 0.5
-        retryExceptions:
-          - org.springframework.web.client.HttpServerErrorException
-          - org.springframework.web.client.ResourceAccessException
   circuitbreaker:
-    circuitBreakerAspectOrder: 2
+    # Menor orden = capa mas externa en Spring AOP: CircuitBreaker (con fallback) envuelve a Retry y RateLimiter
+    circuitBreakerAspectOrder: 1
     instances:
       openLibraryApi:
         registerHealthIndicator: true
@@ -114,6 +92,28 @@ resilience4j:
         recordExceptions:
           - org.springframework.web.client.HttpServerErrorException
           - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpClientErrorException$TooManyRequests
+  retry:
+    retryAspectOrder: 2
+    instances:
+      openLibraryApi:
+        maxAttempts: 3
+        waitDuration: 1s
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        enableRandomizedWait: true
+        randomizedWaitFactor: 0.5
+        retryExceptions:
+          - org.springframework.web.client.HttpServerErrorException
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpClientErrorException$TooManyRequests
+  ratelimiter:
+    rateLimiterAspectOrder: 3
+    instances:
+      openLibraryApi:
+        limitForPeriod: 5
+        limitRefreshPeriod: 1s
+        timeoutDuration: 3s
 
 management:
   endpoints:
@@ -132,6 +132,29 @@ management:
       enabled: true
     db:
       enabled: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: local
+  cloud:
+    aws:
+      credentials:
+        access-key: ${AWS_ACCESS_KEY_ID:test}
+        secret-key: ${AWS_SECRET_ACCESS_KEY:test}
+      endpoint: ${AWS_ENDPOINT_URL:http://localhost:4566}
+      s3:
+        path-style-access-enabled: true
+      sqs:
+        endpoint: ${AWS_ENDPOINT_URL:http://localhost:4566}
+app:
+  aws:
+    s3:
+      presigned-endpoint: ${S3_PRESIGNED_ENDPOINT:http://localhost:4566}
+      public-cdn-base-url: ${CDN_BASE_URL:http://localhost:4566/reading-wrapped-assets}
+  openlibrary:
+    base-url: ${OPENLIBRARY_BASE_URL:https://openlibrary.org}
 
 ---
 spring:

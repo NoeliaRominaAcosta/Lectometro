@@ -28,7 +28,7 @@ public class OpenLibraryClient {
     @Autowired
     public OpenLibraryClient(
             RestClient.Builder restClientBuilder,
-            @Value("${app.openlibrary.base-url:http://localhost:8089}") String baseUrl) {
+            @Value("${app.openlibrary.base-url:https://openlibrary.org}") String baseUrl) {
         this(restClientBuilder.baseUrl(baseUrl).build());
     }
 

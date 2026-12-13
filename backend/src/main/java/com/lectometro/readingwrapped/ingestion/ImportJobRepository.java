@@ -34,7 +34,9 @@ public class ImportJobRepository {
             ImportJobStatus status = ImportJobStatus.valueOf(rs.getString("status"));
 
             int progressPct = 0;
-            if (status == ImportJobStatus.COMPLETED || status == ImportJobStatus.PARTIAL_SUCCESS) {
+            if (status == ImportJobStatus.COMPLETED
+                    || status == ImportJobStatus.PARTIAL_SUCCESS
+                    || status == ImportJobStatus.FAILED) {
                 progressPct = 100;
             } else if (total > 0) {
                 progressPct = Math.min(99, (int) Math.round(((processed + failed) * 100.0) / total));
@@ -115,13 +117,18 @@ public class ImportJobRepository {
         );
     }
 
-    public void finalizeJob(
+    public boolean finalizeJob(
             UUID jobId,
+            ImportJobStatus expectedCurrent,
             ImportJobStatus finalStatus,
             int totalRows,
             int processedRows,
             int failedRows,
             List<ImportJobDto.RowErrorDetail> errors) {
+
+        if (expectedCurrent == null || !expectedCurrent.canTransitionTo(finalStatus)) {
+            return false;
+        }
 
         String errorsJson = "[]";
         try {
@@ -129,7 +136,7 @@ public class ImportJobRepository {
         } catch (Exception ignored) {
         }
 
-        jdbcTemplate.update(
+        int updated = jdbcTemplate.update(
                 """
                 UPDATE import_jobs
                 SET status = ?,
@@ -138,14 +145,16 @@ public class ImportJobRepository {
                     failed_rows = ?,
                     error_details = ?::jsonb,
                     completed_at = CURRENT_TIMESTAMP
-                WHERE id = ?
+                WHERE id = ? AND status = ?
                 """,
                 finalStatus.name(),
                 totalRows,
                 processedRows,
                 failedRows,
                 errorsJson,
-                jobId
+                jobId,
+                expectedCurrent.name()
         );
+        return updated > 0;
     }
 }

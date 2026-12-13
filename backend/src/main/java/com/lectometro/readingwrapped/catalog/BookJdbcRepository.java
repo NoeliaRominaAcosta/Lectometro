@@ -62,17 +62,36 @@ public class BookJdbcRepository {
     }
 
     public List<BookDto> searchByTitleOrAuthor(String query, int limit) {
-        String pattern = "%" + (query == null ? "" : query.trim().toLowerCase()) + "%";
+        String trimmed = query == null ? "" : query.trim();
+        if (trimmed.isEmpty()) {
+            return jdbcTemplate.query(
+                    "SELECT * FROM books ORDER BY created_at DESC LIMIT ?",
+                    BOOK_ROW_MAPPER,
+                    limit
+            );
+        }
+        String escapedLower = escapeLikeWildcards(trimmed.toLowerCase());
+        String escapedUpper = escapeLikeWildcards(trimmed.toUpperCase());
+        String pattern = "%" + escapedLower + "%";
+        String isbnPattern = escapedUpper + "%";
         return jdbcTemplate.query(
                 """
                 SELECT * FROM books
-                WHERE LOWER(title) LIKE ? OR LOWER(author) LIKE ? OR isbn13 LIKE ?
+                WHERE LOWER(title) LIKE ? ESCAPE '\\'
+                   OR LOWER(author) LIKE ? ESCAPE '\\'
+                   OR isbn13 LIKE ? ESCAPE '\\'
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
                 BOOK_ROW_MAPPER,
-                pattern, pattern, pattern.toUpperCase(), limit
+                pattern, pattern, isbnPattern, limit
         );
+    }
+
+    private static String escapeLikeWildcards(String raw) {
+        return raw.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
     }
 
     /**

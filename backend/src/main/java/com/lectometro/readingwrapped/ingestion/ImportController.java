@@ -41,6 +41,9 @@ public class ImportController {
             @Max(value = 5242880, message = "El archivo CSV no puede superar 5 MB (5242880 bytes)")
             long fileSizeBytes,
 
+            @Pattern(
+                    regexp = "(?i)^(GOODREADS|STORYGRAPH|AUTO)$",
+                    message = "sourceFormat debe ser GOODREADS, STORYGRAPH o AUTO")
             String sourceFormat
     ) {}
 
@@ -56,7 +59,7 @@ public class ImportController {
                 request.fileName(),
                 request.fileSha256(),
                 request.fileSizeBytes(),
-                request.sourceFormat() != null ? request.sourceFormat() : "GOODREADS"
+                request.sourceFormat() != null ? request.sourceFormat().toUpperCase() : "AUTO"
         );
 
         HttpStatus status = result.conflict() ? HttpStatus.CONFLICT : HttpStatus.CREATED;
@@ -64,7 +67,12 @@ public class ImportController {
     }
 
     @GetMapping("/{jobId}/status")
-    public ImportJobDto getJobStatus(@PathVariable UUID jobId) {
-        return ingestionService.getJobStatus(jobId);
+    public ImportJobDto getJobStatus(
+            @PathVariable UUID jobId,
+            @RequestHeader(value = "X-User-Id", required = false) String xUserId,
+            @RequestHeader(value = "Authorization", required = false) String authorization) {
+
+        UUID userId = UserContextResolver.resolveUserId(xUserId, authorization);
+        return ingestionService.getJobStatus(jobId, userId);
     }
 }

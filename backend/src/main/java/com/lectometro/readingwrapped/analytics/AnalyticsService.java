@@ -7,10 +7,12 @@ import java.sql.Array;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.Month;
+import java.time.Year;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -67,6 +69,10 @@ public class AnalyticsService {
     public void invalidateUserWrappedCache(UUID userId, int year) {
         try {
             redisTemplate.delete(buildUserWrappedCacheKey(userId, year));
+            if (jdbcTemplate != null) {
+                findExistingShareToken(userId, year)
+                        .ifPresent(token -> redisTemplate.delete(buildShareCacheKey(token)));
+            }
         } catch (Exception e) {
             log.warn("No se pudo invalidar caché Redis wrapped:{}:{}: {}", userId, year, e.getMessage());
         }
@@ -228,7 +234,8 @@ public class AnalyticsService {
 
         int totalBooks = rows.size();
         int totalPages = rows.stream().mapToInt(ReadRow::pages).sum();
-        double avgPagesPerDay = Math.round((totalPages / 365.0) * 10.0) / 10.0;
+        double daysInYear = Year.of(year).length();
+        double avgPagesPerDay = Math.round((totalPages / daysInYear) * 10.0) / 10.0;
 
         double avgRating = rows.stream()
                 .filter(r -> r.userRating() != null && r.userRating() > 0)
@@ -278,11 +285,11 @@ public class AnalyticsService {
         }
         String topMonthName = Month.of(topMonthIdx + 1).name();
 
-        // Top Géneros
+        // Top Géneros (deduplicados por libro para no inflar porcentajes)
         Map<String, Integer> genreCounts = new HashMap<>();
         for (ReadRow r : rows) {
             List<String> gList = (r.genres() == null || r.genres().isEmpty()) ? List.of("Fiction") : r.genres();
-            for (String g : gList) {
+            for (String g : new HashSet<>(gList)) {
                 genreCounts.merge(g, 1, Integer::sum);
             }
         }
