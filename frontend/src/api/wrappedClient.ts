@@ -1,6 +1,14 @@
 const LEGACY_USER_ID_STORAGE_KEY = 'rw_anonymous_user_id';
 const GUEST_SESSION_STORAGE_KEY = 'rw_guest_session_v1';
 const SESSION_REFRESH_BUFFER_MS = 60_000;
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+
+function apiUrl(path: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(path)) {
+    return path;
+  }
+  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+}
 
 export interface GuestSession {
   userId: string;
@@ -126,7 +134,7 @@ export async function ensureGuestSession(
         headers['X-User-Id'] = existingUserId;
       }
 
-      const res = await fetch('/api/v1/auth/guest-session', {
+      const res = await fetch(apiUrl('/api/v1/auth/guest-session'), {
         method: 'POST',
         headers,
       });
@@ -279,9 +287,10 @@ async function authenticatedFetch(
   url: string,
   init: RequestInit = {}
 ): Promise<Response> {
+  const targetUrl = apiUrl(url);
   const extraHeaders = (init.headers as Record<string, string> | undefined) ?? {};
   const headers = await buildAuthHeaders(extraHeaders, false);
-  const firstRes = await fetch(url, { ...init, headers });
+  const firstRes = await fetch(targetUrl, { ...init, headers });
 
   if (firstRes.status !== 401) {
     return firstRes;
@@ -294,7 +303,7 @@ async function authenticatedFetch(
   }
 
   const retryHeaders = await buildAuthHeaders(extraHeaders, false);
-  return fetch(url, { ...init, headers: retryHeaders });
+  return fetch(targetUrl, { ...init, headers: retryHeaders });
 }
 
 async function parseApiError(
@@ -381,7 +390,7 @@ export async function fetchSharedWrapped(
   shareToken: string
 ): Promise<WrappedPayload> {
   const res = await fetch(
-    `/api/v1/wrapped/shared/${encodeURIComponent(shareToken)}`
+    apiUrl(`/api/v1/wrapped/shared/${encodeURIComponent(shareToken)}`)
   );
   if (!res.ok) {
     throw await parseApiError(

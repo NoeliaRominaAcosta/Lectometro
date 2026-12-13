@@ -371,7 +371,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
     <div className="mx-auto w-full max-w-md space-y-5">
       {/* Selector de formato origen */}
       {state.phase === 'IDLE' && (
-        <div className="flex rounded-xl bg-slate-900 p-1 ring-1 ring-slate-800">
+        <div className="flex rounded-xl bg-brand-success-main/35 p-1 ring-1 ring-brand-neutral-80/60">
           {(['AUTO', 'GOODREADS', 'STORYGRAPH'] as const).map((fmt) => (
             <button
               key={fmt}
@@ -379,8 +379,8 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
               onClick={() => dispatch({ type: 'SET_FORMAT', format: fmt })}
               className={`flex-1 rounded-lg py-2 text-xs font-semibold transition ${
                 state.sourceFormat === fmt
-                  ? 'bg-indigo-600 text-white shadow'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-brand-warning-main text-brand-success-pressed shadow-brand-2'
+                  : 'text-brand-warning-bg hover:text-brand-gray-10'
               }`}
             >
               {fmt === 'AUTO'
@@ -402,25 +402,25 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
           onDrop={handleDrop}
           className={`group flex cursor-pointer flex-col items-center justify-center rounded-3xl border-2 border-dashed p-8 text-center transition ${
             isDragging
-              ? 'scale-[1.01] border-indigo-400 bg-indigo-950/40 shadow-lg shadow-indigo-500/10'
-              : 'border-slate-700 bg-slate-900/60 hover:border-indigo-500 hover:bg-slate-900'
+              ? 'scale-[1.01] border-brand-warning-main bg-brand-warning-main/25 shadow-brand-4'
+              : 'border-brand-warning-main/80 bg-brand-success-main/25 hover:border-brand-warning-main hover:bg-brand-success-main/35'
           }`}
         >
           <div
             className={`mb-4 flex h-16 w-16 items-center justify-center rounded-2xl transition ${
               isDragging
-                ? 'scale-110 bg-indigo-500/30 text-indigo-300'
-                : 'bg-indigo-500/10 text-indigo-400 group-hover:scale-110 group-hover:bg-indigo-500/20'
+                ? 'scale-110 bg-brand-warning-main text-brand-success-pressed'
+                : 'bg-brand-warning-main text-brand-success-pressed group-hover:scale-110'
             }`}
           >
             <UploadCloud className="h-8 w-8" />
           </div>
-          <p className="text-base font-semibold text-slate-100">
+          <p className="text-base font-semibold text-brand-gray-10">
             {isDragging
               ? 'Suelta aquí tu archivo CSV'
               : 'Arrastra o sube tu historial de lectura (.csv)'}
           </p>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="mt-1 text-xs text-brand-warning-bg">
             Subida directa a S3 con validación SHA-256 en el navegador (máx. 5 MB)
           </p>
           <input
@@ -440,9 +440,9 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
       {(state.phase === 'COMPUTING_HASH' ||
         state.phase === 'REQUESTING_PRESIGNED_URL' ||
         state.phase === 'UPLOADING_TO_S3') && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 text-center">
-          <FileSpreadsheet className="mx-auto mb-3 h-8 w-8 animate-pulse text-indigo-400" />
-          <p className="text-sm font-medium text-slate-200">
+        <div className="rounded-2xl border border-brand-neutral-80/70 bg-brand-success-main/35 p-6 text-center">
+          <FileSpreadsheet className="mx-auto mb-3 h-8 w-8 animate-pulse text-brand-warning-main" />
+          <p className="text-sm font-medium text-brand-gray-10">
             {state.phase === 'COMPUTING_HASH' &&
               'Calculando huella digital SHA-256 (Web Crypto API)...'}
             {state.phase === 'REQUESTING_PRESIGNED_URL' &&
@@ -465,13 +465,13 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
 
       {/* Resultado exitoso (COMPLETED) */}
       {state.phase === 'READY_SUCCESS' && (
-        <div className="space-y-4 rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-5 text-center">
-          <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-400" />
+        <div className="space-y-4 rounded-2xl border border-brand-success-border bg-brand-success-bg p-5 text-center">
+          <CheckCircle2 className="mx-auto h-8 w-8 text-brand-success-main" />
           <div>
-            <h4 className="text-sm font-semibold text-emerald-200">
+            <h4 className="text-sm font-semibold text-brand-success-pressed">
               ¡Importación completada!
             </h4>
-            <p className="mt-1 text-xs text-emerald-300/80">
+            <p className="mt-1 text-xs text-brand-success-main">
               Se procesaron {state.processedRows} lectura(s) y tu Reading Wrapped está listo.
             </p>
           </div>
@@ -479,7 +479,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
             <button
               type="button"
               onClick={onOpenWrapped}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-lg hover:bg-indigo-500"
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-warning-main py-3 text-sm font-semibold text-brand-success-pressed shadow-brand-4 transition hover:bg-brand-warning-hover hover:text-brand-gray-10"
             >
               <Sparkles className="h-4 w-4" />
               Abrir mi Reading Wrapped
@@ -487,7 +487,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
             <button
               type="button"
               onClick={() => dispatch({ type: 'RESET' })}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-800 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand-success-pressed py-2 text-xs font-semibold text-brand-cream hover:bg-brand-success-main"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Subir otro CSV
@@ -498,23 +498,23 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
 
       {/* Resultado con avisos (PARTIAL_SUCCESS) */}
       {state.phase === 'READY_WITH_WARNINGS' && (
-        <div className="space-y-4 rounded-2xl border border-amber-500/30 bg-amber-950/20 p-5">
+        <div className="space-y-4 rounded-2xl border border-brand-warning-border bg-brand-warning-bg p-5">
           <div className="flex items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-brand-warning-pressed" />
             <div>
-              <h4 className="text-sm font-semibold text-amber-200">
+              <h4 className="text-sm font-semibold text-brand-success-pressed">
                 Importación completada con {state.warnings.length} fila(s) omitida(s)
               </h4>
-              <p className="mt-1 text-xs text-amber-300/80">
+              <p className="mt-1 text-xs text-brand-gray-80">
                 Se procesaron {state.processedRows} lectura(s) con éxito y tu Wrapped ya está listo.
               </p>
             </div>
           </div>
 
-          <div className="max-h-36 overflow-y-auto rounded-xl bg-slate-950/70 p-3 text-xs text-slate-300">
+          <div className="max-h-36 overflow-y-auto rounded-xl border border-brand-warning-border bg-brand-gray-10 p-3 text-xs text-brand-gray-90">
             {state.warnings.map((w, idx) => (
-              <div key={idx} className="border-b border-slate-800 py-1.5 last:border-0">
-                <span className="font-mono text-amber-400">Fila #{w.rowNumber}</span>{' '}
+              <div key={idx} className="border-b border-brand-gray-30 py-1.5 last:border-0">
+                <span className="font-mono font-bold text-brand-warning-pressed">Fila #{w.rowNumber}</span>{' '}
                 ({w.rawIdentifier}): {w.reason}
               </div>
             ))}
@@ -524,7 +524,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
             <button
               type="button"
               onClick={onOpenWrapped}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-lg hover:bg-indigo-500"
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-warning-main py-3 text-sm font-semibold text-brand-success-pressed shadow-brand-4 transition hover:bg-brand-warning-hover hover:text-brand-gray-10"
             >
               <Sparkles className="h-4 w-4" />
               Abrir mi Reading Wrapped
@@ -532,7 +532,7 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
             <button
               type="button"
               onClick={() => dispatch({ type: 'RESET' })}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-800 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand-success-pressed py-2 text-xs font-semibold text-brand-cream hover:bg-brand-success-main"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Subir otro CSV
@@ -543,12 +543,12 @@ export const CsvDropzone: React.FC<CsvDropzoneProps> = ({ onOpenWrapped }) => {
 
       {/* Estado de Error */}
       {state.phase === 'ERROR' && (
-        <div className="space-y-4 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-5 text-center">
-          <p className="text-sm font-medium text-rose-300">{state.message}</p>
+        <div className="space-y-4 rounded-2xl border border-brand-danger-border bg-brand-danger-bg p-5 text-center">
+          <p className="text-sm font-medium text-brand-danger-pressed">{state.message}</p>
           <button
             type="button"
             onClick={() => dispatch({ type: 'RESET' })}
-            className="inline-flex items-center gap-2 rounded-xl bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            className="inline-flex items-center gap-2 rounded-xl bg-brand-danger-main px-4 py-2 text-xs font-semibold text-brand-gray-10 hover:bg-brand-danger-hover"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Intentar nuevamente

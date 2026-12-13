@@ -12,9 +12,8 @@ import { ImagePlus, Loader2, Save, Trash2, X } from 'lucide-react';
 interface ManualBookFormProps {
   initialTitle?: string;
   initialBook?: BookDto | null;
-  defaultYear?: number;
   onClose: () => void;
-  onCreated: (book: BookDto, markedAsRead: boolean, readYear?: number) => void;
+  onCreated: (book: BookDto, markedAsRead: boolean) => void;
 }
 
 function getLocalTodayIsoDate(): string {
@@ -25,18 +24,9 @@ function getLocalTodayIsoDate(): string {
   return `${y}-${m}-${d}`;
 }
 
-function getInitialDateRead(defaultYear?: number): string {
-  const currentYear = new Date().getFullYear();
-  if (!defaultYear || defaultYear === currentYear) {
-    return getLocalTodayIsoDate();
-  }
-  return `${defaultYear}-06-15`;
-}
-
 export const ManualBookForm: React.FC<ManualBookFormProps> = ({
   initialTitle = '',
   initialBook = null,
-  defaultYear,
   onClose,
   onCreated,
 }) => {
@@ -76,7 +66,7 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
       URL.revokeObjectURL(objectUrl);
     };
   }, [coverFile, initialBook?.coverUrl]);
-  const [dateRead, setDateRead] = useState(() => getInitialDateRead(defaultYear));
+  const [dateRead, setDateRead] = useState(() => getLocalTodayIsoDate());
   const [userRating, setUserRating] = useState(5);
 
   const [submitting, setSubmitting] = useState(false);
@@ -135,11 +125,7 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
         },
       });
 
-      const parsedReadYear = markAsRead
-        ? Number(dateRead.slice(0, 4)) || new Date().getFullYear()
-        : undefined;
-
-      onCreated(created, markAsRead, parsedReadYear);
+      onCreated(created, markAsRead);
     } catch (err) {
       if (err instanceof ApiProblemError) {
         setError(err.detail);
@@ -157,20 +143,20 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-brand-success-pressed/75 p-4 backdrop-blur-sm">
       <form
         onSubmit={handleSubmit}
-        className="max-h-[90vh] w-full max-w-md space-y-3.5 overflow-y-auto rounded-3xl border border-slate-800 bg-slate-900 p-6 shadow-2xl"
+        className="no-scrollbar max-h-[90vh] w-full max-w-md space-y-3.5 overflow-y-auto rounded-3xl border border-brand-neutral-80/60 bg-brand-neutral-90 p-6 text-brand-gray-10 shadow-brand-8"
       >
         <div className="flex items-center justify-between">
           <div>
-            <h3 className="text-lg font-bold text-white">
+            <h3 className="font-serif text-lg font-bold text-brand-gray-10">
               {isExistingBook
                 ? 'Registrar Lectura del Catálogo'
                 : 'Alta Manual en Catálogo Comunitario'}
             </h3>
             {isExistingBook && initialBook && (
-              <p className="text-[11px] text-indigo-300">
+              <p className="text-[11px] text-brand-warning-border">
                 Libro existente ({initialBook.isbn13}) · Los datos faltantes se completarán sin duplicar el registro.
               </p>
             )}
@@ -178,17 +164,17 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="rounded-full p-1 text-brand-warning-bg transition hover:bg-brand-warning-border hover:text-brand-success-pressed"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-brand-danger-border bg-brand-danger-bg p-3 text-xs text-brand-danger-pressed">
             <p className="font-medium">{error}</p>
             {Object.keys(fieldErrors).length > 0 && (
-              <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-rose-200/90">
+              <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-brand-danger-main">
                 {Object.entries(fieldErrors).map(([field, msg]) => (
                   <li key={field}>
                     <span className="font-mono">{field}</span>: {msg}
@@ -200,7 +186,7 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
         )}
 
         <div>
-          <label className="block text-xs font-semibold text-slate-300">
+          <label className="block text-xs font-semibold text-brand-warning-bg">
             Título *
           </label>
           <input
@@ -210,17 +196,21 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="Ej: Nuestra parte de noche"
-            className={`mt-1 w-full rounded-xl border border-slate-700 px-3 py-2 text-sm text-white ${
-              isExistingBook ? 'bg-slate-900 text-slate-300' : 'bg-slate-950'
+            className={`mt-1 w-full rounded-xl border border-brand-success-border px-3 py-2 text-sm placeholder-brand-gray-60 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none ${
+              isExistingBook
+                ? 'bg-brand-gray-20 text-brand-gray-80'
+                : 'bg-brand-gray-10 text-brand-gray-100'
             }`}
           />
           {fieldErrors.title && (
-            <p className="mt-1 text-[11px] text-rose-400">{fieldErrors.title}</p>
+            <p className="mt-1 text-[11px] font-medium text-brand-warning-border">
+              {fieldErrors.title}
+            </p>
           )}
         </div>
 
         <div>
-          <label className="block text-xs font-semibold text-slate-300">
+          <label className="block text-xs font-semibold text-brand-warning-bg">
             Autor(a) *
           </label>
           <input
@@ -230,18 +220,22 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
             value={author}
             onChange={(e) => setAuthor(e.target.value)}
             placeholder="Ej: Mariana Enriquez"
-            className={`mt-1 w-full rounded-xl border border-slate-700 px-3 py-2 text-sm text-white ${
-              isExistingBook ? 'bg-slate-900 text-slate-300' : 'bg-slate-950'
+            className={`mt-1 w-full rounded-xl border border-brand-success-border px-3 py-2 text-sm placeholder-brand-gray-60 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none ${
+              isExistingBook
+                ? 'bg-brand-gray-20 text-brand-gray-80'
+                : 'bg-brand-gray-10 text-brand-gray-100'
             }`}
           />
           {fieldErrors.author && (
-            <p className="mt-1 text-[11px] text-rose-400">{fieldErrors.author}</p>
+            <p className="mt-1 text-[11px] font-medium text-brand-warning-border">
+              {fieldErrors.author}
+            </p>
           )}
         </div>
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="block text-xs font-semibold text-slate-300">
+            <label className="block text-xs font-semibold text-brand-warning-bg">
               ISBN (Opcional)
             </label>
             <input
@@ -254,15 +248,15 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
                   ? initialBook?.isbn13 || 'SYNTH-...'
                   : 'Vacío = SYNTH-...'
               }
-              className={`mt-1 w-full rounded-xl border border-slate-700 px-3 py-2 text-xs text-white ${
+              className={`mt-1 w-full rounded-xl border border-brand-success-border px-3 py-2 text-xs placeholder-brand-gray-60 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none ${
                 isExistingBook && Boolean(initialIsbn)
-                  ? 'bg-slate-900 text-slate-300'
-                  : 'bg-slate-950'
+                  ? 'bg-brand-gray-20 text-brand-gray-80'
+                  : 'bg-brand-gray-10 text-brand-gray-100'
               }`}
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-300">
+            <label className="block text-xs font-semibold text-brand-warning-bg">
               Páginas
             </label>
             <input
@@ -271,10 +265,10 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
               value={pageCount}
               onChange={(e) => setPageCount(e.target.value)}
               placeholder="Ej: 320"
-              className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              className="mt-1 w-full rounded-xl border border-brand-success-border bg-brand-gray-10 px-3 py-2 text-xs text-brand-gray-100 placeholder-brand-gray-60 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none"
             />
             {fieldErrors.pageCount && (
-              <p className="mt-1 text-[11px] text-rose-400">
+              <p className="mt-1 text-[11px] font-medium text-brand-warning-border">
                 {fieldErrors.pageCount}
               </p>
             )}
@@ -283,7 +277,7 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="block text-xs font-semibold text-slate-300">
+            <label className="block text-xs font-semibold text-brand-warning-bg">
               Año Publicación
             </label>
             <input
@@ -291,48 +285,48 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
               value={publishYear}
               onChange={(e) => setPublishYear(e.target.value)}
               placeholder="Ej: 2024"
-              className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              className="mt-1 w-full rounded-xl border border-brand-success-border bg-brand-gray-10 px-3 py-2 text-xs text-brand-gray-100 placeholder-brand-gray-60 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none"
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-300">
+            <label className="block text-xs font-semibold text-brand-warning-bg">
               Géneros (separados por coma)
             </label>
             <input
               type="text"
               value={genresText}
               onChange={(e) => setGenresText(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              className="mt-1 w-full rounded-xl border border-brand-success-border bg-brand-gray-10 px-3 py-2 text-xs text-brand-gray-100 placeholder-brand-gray-60 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none"
             />
           </div>
         </div>
 
         <div>
-          <label className="block text-xs font-semibold text-slate-300">
+          <label className="block text-xs font-semibold text-brand-warning-bg">
             Sinopsis / Descripción
           </label>
           <textarea
-            rows={2}
+            rows={4}
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            className="mt-1 w-full resize-none rounded-xl border border-brand-success-border bg-brand-gray-10 px-3 py-2 text-xs text-brand-gray-100 placeholder-brand-gray-60 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none"
           />
         </div>
 
         {/* Portada con compresión WebP/JPEG en cliente + preview */}
         <div className="space-y-2">
           {coverPreviewUrl && (
-            <div className="flex items-center gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
+            <div className="flex items-center gap-3 rounded-xl border border-brand-warning-border/50 bg-brand-success-main/25 p-2.5">
               <img
                 src={coverPreviewUrl}
                 alt="Vista previa de portada"
-                className="h-16 w-11 shrink-0 rounded-md object-cover shadow"
+                className="h-16 w-11 shrink-0 rounded-md object-cover shadow-brand-2"
               />
               <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-semibold text-slate-200">
+                <p className="truncate text-xs font-semibold text-brand-gray-10">
                   {coverFile ? coverFile.name : 'Portada actual del catálogo'}
                 </p>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px] text-brand-warning-bg">
                   {coverFile
                     ? `${Math.max(1, Math.round(coverFile.size / 1024))} KB original · se optimizará <= 1 MB`
                     : 'Puedes subir otra imagen para reemplazarla si está vacía'}
@@ -342,7 +336,7 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
                 <button
                   type="button"
                   onClick={() => setCoverFile(null)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-950/40 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-950/70"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-brand-danger-border bg-brand-danger-bg px-2.5 py-1.5 text-[11px] font-semibold text-brand-danger-pressed transition hover:bg-brand-warning-border"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   Quitar
@@ -351,14 +345,14 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
             </div>
           )}
 
-          <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-slate-700 bg-slate-950 py-2.5 text-xs font-semibold text-slate-300 hover:border-indigo-500">
-            <ImagePlus className="h-4 w-4 text-indigo-400" />
+          <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-brand-warning-border/80 bg-brand-success-main/25 py-2.5 text-xs font-semibold text-brand-warning-bg transition hover:border-brand-warning-border hover:bg-brand-warning-border/20 hover:text-brand-warning-border">
+            <ImagePlus className="h-4 w-4 text-brand-warning-border" />
             <span>
               {coverFile
                 ? 'Cambiar imagen de portada'
                 : coverPreviewUrl
                 ? 'Subir otra portada (opcional)'
-                : 'Subir portada (se optimiza automáticamente <= 1 MB)'}
+                : 'Subir portada'}
             </span>
             <input
               type="file"
@@ -373,13 +367,13 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
         </div>
 
         {/* Opción Marcar como Leído */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3.5">
-          <label className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+        <div className="rounded-2xl border border-brand-warning-border/50 bg-brand-success-main/25 p-3.5">
+          <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-brand-warning-bg transition hover:text-brand-warning-border">
             <input
               type="checkbox"
               checked={markAsRead}
               onChange={(e) => setMarkAsRead(e.target.checked)}
-              className="rounded border-slate-700 bg-slate-900 text-indigo-600"
+              className="rounded border-brand-success-border bg-brand-gray-10 accent-brand-warning-pressed"
             />
             Sumar a mis lecturas y recalcular mi Wrapped
           </label>
@@ -387,24 +381,24 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
           {markAsRead && (
             <div className="mt-3 grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] text-slate-400">
+                <label className="block text-[11px] text-brand-warning-bg">
                   Fecha de lectura
                 </label>
                 <input
                   type="date"
                   value={dateRead}
                   onChange={(e) => setDateRead(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                  className="mt-1 w-full rounded-lg border border-brand-success-border bg-brand-gray-10 px-2.5 py-1.5 text-xs text-brand-gray-100 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400">
+                <label className="block text-[11px] text-brand-warning-bg">
                   Tu calificación (1-5 ★)
                 </label>
                 <select
                   value={userRating}
                   onChange={(e) => setUserRating(Number(e.target.value))}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                  className="mt-1 w-full rounded-lg border border-brand-success-border bg-brand-gray-10 px-2.5 py-1.5 text-xs text-brand-gray-100 transition hover:border-brand-warning-border focus:border-brand-warning-border focus:outline-none"
                 >
                   {[5, 4, 3, 2, 1].map((r) => (
                     <option key={r} value={r}>
@@ -420,7 +414,7 @@ export const ManualBookForm: React.FC<ManualBookFormProps> = ({
         <button
           type="submit"
           disabled={submitting}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-sm font-bold text-white shadow-lg hover:bg-indigo-500 disabled:opacity-50"
+          className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-warning-pressed py-3 text-sm font-bold text-brand-gray-10 shadow-brand-4 transition hover:bg-brand-warning-border hover:text-brand-success-pressed disabled:opacity-50"
         >
           {submitting ? (
             <>

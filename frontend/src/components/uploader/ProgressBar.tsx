@@ -100,10 +100,10 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
   const failed = statusData?.failedRows ?? 0;
 
   return (
-    <div className="w-full rounded-2xl border border-slate-800 bg-slate-900/80 p-6 shadow-xl">
+    <div className="w-full rounded-2xl border border-brand-neutral-80/70 bg-brand-success-main/35 p-6 shadow-brand-4">
       {resumedFromConflict && (
-        <div className="mb-3 flex items-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-950/40 px-3 py-2 text-xs text-indigo-200">
-          <Info className="h-4 w-4 shrink-0 text-indigo-400" />
+        <div className="mb-3 flex items-center gap-2 rounded-xl border border-brand-warning-border bg-brand-warning-bg px-3 py-2 text-xs text-brand-success-pressed">
+          <Info className="h-4 w-4 shrink-0 text-brand-warning-pressed" />
           <span>
             Este archivo ya estaba en proceso. Retomando seguimiento en vivo sin volver a subirlo.
           </span>
@@ -111,8 +111,8 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
       )}
 
       {transientRetries > 0 && (
-        <div className="mb-3 flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
-          <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
+        <div className="mb-3 flex items-center gap-2 rounded-xl border border-brand-warning-border bg-brand-warning-bg px-3 py-2 text-xs text-brand-success-pressed">
+          <WifiOff className="h-4 w-4 shrink-0 text-brand-warning-pressed" />
           <span>
             Conexión inestable. Reintentando consulta ({transientRetries}/{MAX_TRANSIENT_RETRIES})...
           </span>
@@ -122,15 +122,15 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           {statusData?.status === 'COMPLETED' ? (
-            <CheckCircle2 className="h-5 w-5 text-emerald-400" />
+            <CheckCircle2 className="h-5 w-5 text-brand-success-focus" />
           ) : statusData?.status === 'PARTIAL_SUCCESS' ? (
-            <AlertTriangle className="h-5 w-5 text-amber-400" />
+            <AlertTriangle className="h-5 w-5 text-brand-warning-main" />
           ) : statusData?.status === 'FAILED' ? (
-            <XCircle className="h-5 w-5 text-rose-400" />
+            <XCircle className="h-5 w-5 text-brand-danger-bg" />
           ) : (
-            <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
+            <Loader2 className="h-5 w-5 animate-spin text-brand-warning-main" />
           )}
-          <span className="text-sm font-semibold text-slate-200">
+          <span className="text-sm font-semibold text-brand-gray-10">
             {statusData?.status === 'PENDING'
               ? 'En cola de procesamiento (SQS)...'
               : statusData?.status === 'PROCESSING'
@@ -138,25 +138,25 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
               : 'Procesando historial lector...'}
           </span>
         </div>
-        <span className="font-mono text-sm font-bold text-indigo-400">
+        <span className="font-mono text-sm font-bold text-brand-warning-main">
           {pct}%
         </span>
       </div>
 
-      <div className="h-3 w-full overflow-hidden rounded-full bg-slate-800">
+      <div className="h-3 w-full overflow-hidden rounded-full bg-brand-success-pressed/45">
         <div
-          className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 transition-all duration-500"
+          className="h-full rounded-full bg-brand-warning-main transition-all duration-500"
           style={{ width: `${Math.max(5, pct)}%` }}
         />
       </div>
 
-      <div className="mt-3 flex justify-between text-xs text-slate-400">
+      <div className="mt-3 flex justify-between text-xs text-brand-warning-bg">
         <span>
-          Libros procesados: <strong className="text-slate-200">{processed}</strong>
+          Libros procesados: <strong className="text-brand-gray-10">{processed}</strong>
           {total > 0 ? ` / ${total}` : ''}
         </span>
         {failed > 0 && (
-          <span className="text-amber-400">
+          <span className="text-brand-warning-main">
             Filas omitidas: <strong>{failed}</strong>
           </span>
         )}
